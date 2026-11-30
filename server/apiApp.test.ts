@@ -2505,7 +2505,8 @@ test('Phase 2B Content Studio API routes enforce owner auth, UUID validation, an
                       title: 'Positioning Before Volume',
                       hook: 'Most founders post more when they need sharper positioning.',
                       alternativeHooks: ['Volume cannot fix vague positioning.'],
-                      mainCopy: 'Clarify who you serve and what bottleneck you solve before scaling cadence.',
+                      mainCopy:
+                        'Clarify who you serve and what bottleneck you solve before scaling cadence. When your team ships generic insights across LinkedIn every week without a distinct buyer thesis, prospects scroll past because every competitor sounds identical. Start by anchoring every draft in one specific client bottleneck, one measurable transformation, and one clear point of view from your positioning framework. Then break that single thesis into three concrete takeaways: first, name the costly status quo mistake buyers tolerate today; second, show the practical operational shift that fixes it; third, outline the immediate diagnostic step a founder can run in ten minutes. Consistent volume only compounds pipeline once your core message earns instant recognition from the right decision-makers.',
                       cta: 'Book a discovery call.',
                       hashtags: ['#B2BStrategy'],
                       visualDirection: 'Clean text layout',
@@ -3272,4 +3273,254 @@ test('Phase 6 API regression: workspace overview, profile update, and brand life
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('Content Length Intelligence API: forwards per-length maxOutputTokens and executes at most 1 bounded expansion pass on substantially short drafts', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brandflow-length-intel-'));
+  const words = (n: number, prefix = 'word') =>
+    Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`).join(' ');
+
+  try {
+    const ownerRepo = new LocalJsonStorageRepository(OWNER_ID, 'owner@example.com', tempDir);
+    const brand = await ownerRepo.createBrand({
+      brandName: 'Vanguard Strategy Co',
+      businessDescription: 'B2B positioning and revenue architecture advisory.',
+      industry: 'B2B Consulting',
+      productsOrServices: 'Positioning Sprints, Editorial Systems',
+      targetMarket: 'B2B founders and CMOs',
+      primaryLocation: 'Austin, TX',
+    });
+
+    // Scenario A: substantially short Long article triggers strictly 1 expand refinement pass and returns expanded output
+    const seenTokens: Array<number | undefined> = [];
+    let callCountA = 0;
+
+    await withTestServer(
+      async (baseUrl) => {
+        const headers = {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer owner-token',
+        };
+
+        // 1. Short social post compliant on first try -> 1 call only, smaller maxOutputTokens
+        const shortRes = await fetch(`${baseUrl}/api/brands/${brand.id}/prompts/execute`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            promptId: 'content_studio_generate_asset',
+            variables: {
+              studioGenerationOptions: {
+                platform: 'LinkedIn',
+                formatCategory: 'social_post',
+                contentLength: 'short',
+              },
+              studioCalendarBrief: { mode: 'standalone', platform: 'LinkedIn' },
+            },
+          }),
+        });
+        assert.equal(shortRes.status, 200);
+        const shortJson = (await shortRes.json()) as {
+          lengthValidation?: {
+            status: string;
+            expansionAttempted?: boolean;
+            expansionApplied?: boolean;
+            wordCount: number;
+          };
+        };
+        assert.equal(callCountA, 1);
+        assert.equal(shortJson.lengthValidation?.status, 'within_target');
+        assert.equal(shortJson.lengthValidation?.expansionAttempted, false);
+
+        // 2. Long social post returns only 40 words initially -> bounded single expansion triggers (calls 2 & 3)
+        const longRes = await fetch(`${baseUrl}/api/brands/${brand.id}/prompts/execute`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            promptId: 'content_studio_generate_asset',
+            variables: {
+              studioGenerationOptions: {
+                platform: 'LinkedIn',
+                formatCategory: 'social_post',
+                contentLength: 'long',
+              },
+              studioCalendarBrief: { mode: 'standalone', platform: 'LinkedIn' },
+            },
+          }),
+        });
+        assert.equal(longRes.status, 200);
+        const longJson = (await longRes.json()) as {
+          output: { asset: { mainCopy: string } };
+          lengthValidation?: {
+            status: string;
+            expansionAttempted?: boolean;
+            expansionApplied?: boolean;
+            initialWordCount?: number;
+            wordCount: number;
+          };
+        };
+        assert.equal(callCountA, 3); // 1 short + 1 under-length long + 1 bounded expand
+        assert.equal(longJson.lengthValidation?.expansionAttempted, true);
+        assert.equal(longJson.lengthValidation?.expansionApplied, true);
+        assert.equal(longJson.lengthValidation?.status, 'within_target');
+        assert.ok((longJson.lengthValidation?.initialWordCount ?? 999) < 60);
+        assert.ok((longJson.lengthValidation?.wordCount ?? 0) >= 200);
+        assert.ok(seenTokens[0]! < seenTokens[1]!);
+        assert.ok(seenTokens[2]! >= seenTokens[1]!);
+      },
+      {
+        storageFactory: (userId, _accessToken, userEmail) =>
+          new LocalJsonStorageRepository(userId, userEmail, tempDir),
+        generateAiContent: async (input) => {
+          callCountA += 1;
+          seenTokens.push(input.maxOutputTokens);
+
+          if (callCountA === 1) {
+            return {
+              text: JSON.stringify({
+                suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co'],
+                missingContextNotes: [],
+                researchCaveat: 'Pending human review.',
+                aiSuggestions: { creativeRationale: 'Short.', platformBestPracticesApplied: ['Tight hook'] },
+                asset: {
+                  title: 'Short Post',
+                  hook: words(8, 'hook'),
+                  alternativeHooks: ['Alt hook'],
+                  mainCopy: words(65, 'short'),
+                  cta: words(6, 'cta'),
+                  hashtags: ['#B2B'],
+                  visualDirection: 'Minimal',
+                },
+              }),
+              model: DEFAULT_GEMINI_MODEL,
+              generatedAt: '2026-11-30T12:00:00.000Z',
+            };
+          }
+
+          if (callCountA === 2) {
+            // Substantially short draft for Long (200-300 target)
+            return {
+              text: JSON.stringify({
+                suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co'],
+                missingContextNotes: [],
+                researchCaveat: 'Pending human review.',
+                aiSuggestions: { creativeRationale: 'Initial short draft.', platformBestPracticesApplied: ['Hook'] },
+                asset: {
+                  title: 'Long Post',
+                  hook: words(6, 'hook'),
+                  alternativeHooks: ['Alt hook'],
+                  mainCopy: words(32, 'tiny'),
+                  cta: words(5, 'cta'),
+                  hashtags: ['#B2B'],
+                  visualDirection: 'Clean',
+                },
+              }),
+              model: DEFAULT_GEMINI_MODEL,
+              generatedAt: '2026-11-30T12:00:01.000Z',
+            };
+          }
+
+          // Call 3: bounded expansion pass verifies expand instructions and returns full 230-word Long copy
+          assert.ok(input.prompt.includes('Refinement Length Mode (EXPAND)'));
+          return {
+            text: JSON.stringify({
+              suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co', 'Target Market: B2B founders'],
+              missingContextNotes: [],
+              researchCaveat: 'Expanded draft pending review.',
+              aiSuggestions: {
+                changeSummary: 'Expanded with concrete positioning steps.',
+                editorialNotes: ['Preserved verified brand facts.'],
+              },
+              asset: {
+                title: 'Long Post',
+                hook: words(10, 'hook'),
+                alternativeHooks: ['Alt hook'],
+                mainCopy: words(215, 'deep'),
+                cta: words(8, 'cta'),
+                hashtags: ['#B2B'],
+                visualDirection: 'Clean',
+              },
+            }),
+            model: DEFAULT_GEMINI_MODEL,
+            generatedAt: '2026-11-30T12:00:02.000Z',
+          };
+        },
+      },
+    );
+
+    // Scenario B: if the 1 bounded expansion call fails or stays short, return the valid initial draft with non-blocking notice (max 2 calls, no loop)
+    let callCountB = 0;
+    await withTestServer(
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/brands/${brand.id}/prompts/execute`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer owner-token',
+          },
+          body: JSON.stringify({
+            promptId: 'content_studio_generate_asset',
+            variables: {
+              studioGenerationOptions: {
+                platform: 'LinkedIn',
+                formatCategory: 'educational_post',
+                contentLength: 'long',
+              },
+              studioCalendarBrief: { mode: 'standalone', platform: 'LinkedIn' },
+            },
+          }),
+        });
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          status: string;
+          output: { asset: { title: string } };
+          lengthValidation?: {
+            status: string;
+            needsExpansion: boolean;
+            expansionAttempted?: boolean;
+            expansionApplied?: boolean;
+            notice?: string;
+          };
+        };
+        assert.equal(body.status, 'success');
+        assert.equal(body.output.asset.title, 'Fallback Preserved Draft');
+        assert.equal(callCountB, 2); // strictly bounded to 1 generation + 1 failed expansion attempt
+        assert.equal(body.lengthValidation?.status, 'substantially_short');
+        assert.equal(body.lengthValidation?.expansionAttempted, true);
+        assert.equal(body.lengthValidation?.expansionApplied, false);
+        assert.ok(body.lengthValidation?.notice);
+      },
+      {
+        storageFactory: (userId, _accessToken, userEmail) =>
+          new LocalJsonStorageRepository(userId, userEmail, tempDir),
+        generateAiContent: async () => {
+          callCountB += 1;
+          if (callCountB === 1) {
+            return {
+              text: JSON.stringify({
+                suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co'],
+                missingContextNotes: [],
+                researchCaveat: 'Pending human review.',
+                aiSuggestions: { creativeRationale: 'Brief.', platformBestPracticesApplied: ['Hook'] },
+                asset: {
+                  title: 'Fallback Preserved Draft',
+                  hook: words(6, 'hook'),
+                  alternativeHooks: ['Alt'],
+                  mainCopy: words(40, 'short'),
+                  cta: words(5, 'cta'),
+                  hashtags: ['#B2B'],
+                  visualDirection: 'Clean',
+                },
+              }),
+              model: DEFAULT_GEMINI_MODEL,
+              generatedAt: '2026-11-30T12:05:00.000Z',
+            };
+          }
+          throw new GeminiProviderError('Temporary upstream busy.', 503, 'provider_unavailable');
+        },
+      },
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 

@@ -19,6 +19,21 @@ import type {
   CreateContentAssetInput,
 } from '../types/brand.ts';
 import { extractApprovedCalendarContext } from './contentCalendarLogic.ts';
+export {
+  buildStudioLengthPromptInstruction,
+  buildStudioRefineLengthInstruction,
+  countWords,
+  evaluateContentLengthCompliance,
+  formatLengthOptionLabel,
+  measureContentAssetLength,
+  resolveContentLengthTarget,
+  resolveStudioMaxOutputTokens,
+  type ContentLengthComplianceStatus,
+  type ContentLengthEvaluation,
+  type ContentLengthMeasurement,
+  type ContentLengthRule,
+  type ContentLengthTargetSpec,
+} from './contentLengthSpec.ts';
 
 export const CONTENT_ASSET_STATUSES: readonly {
   value: ContentAssetStatus;
@@ -531,6 +546,7 @@ export function buildStudioRefineVariables(
     platform: string;
     formatCategory: ContentAssetFormatCategory;
     formatLabel: string;
+    contentLength?: ContentLengthPreference;
     body: ContentAssetBody;
     generationOptions: ContentStudioGenerationOptions;
     handoffSnapshot: ContentStudioHandoffPayload | null;
@@ -556,6 +572,7 @@ export function buildStudioRefineVariables(
 
   const options: ContentStudioGenerationOptions = {
     ...asset.generationOptions,
+    contentLength: asset.generationOptions?.contentLength ?? asset.contentLength ?? 'medium',
     platform: effectivePlatform,
     formatCategory: effectiveFormatCategory,
     toneOfVoice: effectiveTone,

@@ -168,6 +168,7 @@ export interface AiGenerateRequest {
   model?: AllowedGeminiModel;
   responseMimeType?: AiResponseMimeType;
   responseSchema?: Record<string, unknown>;
+  maxOutputTokens?: number;
 }
 
 export interface AiGenerateResponse {

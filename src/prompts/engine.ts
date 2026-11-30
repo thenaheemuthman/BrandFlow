@@ -71,6 +71,11 @@ import {
   optimizeCustomerPersonasOrMessagingVariables,
   type CustomerIntelligencePromptId,
 } from './customerContextBudget.ts';
+import {
+  buildStudioLengthPromptInstruction,
+  buildStudioRefineLengthInstruction,
+  resolveStudioMaxOutputTokens,
+} from '../utils/contentLengthSpec.ts';
 
 export {
   MARKETING_STRATEGY_PROMPT_TARGET_BUDGET,
@@ -681,6 +686,7 @@ export function buildPromptVariableMap(
       'studioBrandContext',
       'studioAudienceContext',
       'studioStrategyContext',
+      'studioLengthSpec',
     ]);
 
     for (const [key, rawValue] of Object.entries(extraVariables)) {
@@ -1201,14 +1207,94 @@ export function compilePromptTemplate(
         contentOptimizedVariables,
       )
     : contentOptimizedVariables;
+
+  let preStudioVariables = calendarOptimizedVariables;
+  let maxOutputTokens: number | undefined;
+
+  if (isContentStudioPromptId(definition.promptId)) {
+    let parsedStudioOptions: Record<string, unknown> = {};
+    try {
+      const rawOptions = calendarOptimizedVariables.studioGenerationOptions;
+      if (typeof rawOptions === 'string' && rawOptions.trim().startsWith('{')) {
+        const parsed: unknown = JSON.parse(rawOptions);
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          parsedStudioOptions = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      parsedStudioOptions = {};
+    }
+
+    const formatCategory =
+      typeof parsedStudioOptions.formatCategory === 'string'
+        ? parsedStudioOptions.formatCategory
+        : undefined;
+    const contentLength =
+      typeof parsedStudioOptions.contentLength === 'string'
+        ? parsedStudioOptions.contentLength
+        : undefined;
+    const basePlatform =
+      typeof parsedStudioOptions.platform === 'string'
+        ? parsedStudioOptions.platform
+        : undefined;
+
+    if (definition.promptId === 'content_studio_refine_asset') {
+      const refinementAction =
+        typeof calendarOptimizedVariables.refinementAction === 'string'
+          ? calendarOptimizedVariables.refinementAction
+          : undefined;
+      const targetPlatformVar =
+        typeof calendarOptimizedVariables.targetPlatform === 'string' &&
+        calendarOptimizedVariables.targetPlatform !== 'Not provided'
+          ? calendarOptimizedVariables.targetPlatform
+          : undefined;
+      const effectivePlatform =
+        refinementAction === 'adapt_platform' && targetPlatformVar
+          ? targetPlatformVar
+          : basePlatform;
+      const effectiveFormatCategory =
+        refinementAction === 'adapt_platform' ? 'platform_adaptation' : formatCategory;
+
+      preStudioVariables = {
+        ...calendarOptimizedVariables,
+        studioLengthSpec: buildStudioRefineLengthInstruction({
+          formatCategory: effectiveFormatCategory,
+          contentLength,
+          platform: effectivePlatform,
+          refinementAction,
+        }),
+      };
+      maxOutputTokens = resolveStudioMaxOutputTokens({
+        formatCategory: effectiveFormatCategory,
+        contentLength,
+        platform: effectivePlatform,
+        refinementAction,
+      });
+    } else {
+      preStudioVariables = {
+        ...calendarOptimizedVariables,
+        studioLengthSpec: buildStudioLengthPromptInstruction({
+          formatCategory,
+          contentLength,
+          platform: basePlatform,
+        }),
+      };
+      maxOutputTokens = resolveStudioMaxOutputTokens({
+        formatCategory,
+        contentLength,
+        platform: basePlatform,
+      });
+    }
+  }
+
   const finalResolvedVariables = isContentStudioPromptId(definition.promptId)
     ? optimizeContentStudioPromptVariables(
         definition,
         verifiedContext,
         compiledSystemInstructions,
-        calendarOptimizedVariables,
+        preStudioVariables,
       )
-    : calendarOptimizedVariables;
+    : preStudioVariables;
 
   const { compiledUserPrompt, combinedPromptText } = renderPromptWithVariables(
     definition,
@@ -1241,6 +1327,7 @@ export function compilePromptTemplate(
     compiledUserPrompt,
     combinedPromptText,
     contextPayload,
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
   };
 }
 
@@ -1454,6 +1541,9 @@ export async function executePrompt(
       definition.expectedOutputStructure.format === 'json'
         ? definition.expectedOutputStructure.geminiResponseSchema
         : undefined,
+    ...(compiled.maxOutputTokens !== undefined
+      ? { maxOutputTokens: compiled.maxOutputTokens }
+      : {}),
   });
 
   const outputCheck = validateStructuredOutput(

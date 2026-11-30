@@ -3999,6 +3999,144 @@ test('Phase 4A: customer_audience_interests deterministic compactor handles 6, 8
   );
 });
 
+test('Content Length Intelligence: Content Studio prompts inject deterministic studioLengthSpec, resist spoofing, emit distinct maxOutputTokens, and preserve 9500/12000 budgets', async () => {
+  const { brand, modules: strategyModules } = buildMarketingBudgetFixture('extreme');
+  const verified = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules,
+  });
+
+  const genDef = resolveExecutablePrompt('content_studio_generate_asset');
+  const refineDef = resolveExecutablePrompt('content_studio_refine_asset');
+
+  const compiledTokensByLength: Record<'short' | 'medium' | 'long', number> = {
+    short: 0,
+    medium: 0,
+    long: 0,
+  };
+
+  for (const contentLength of ['short', 'medium', 'long'] as const) {
+    const compiled = compilePromptTemplate(genDef, verified, {
+      studioGenerationOptions: JSON.stringify({
+        platform: 'LinkedIn',
+        formatCategory: 'long_form_article',
+        formatLabel: 'Long-Form Article / Blog',
+        toneOfVoice: 'Direct executive',
+        contentLength,
+        primaryObjective: 'Demonstrate category authority',
+        targetAudience: 'B2B Founders',
+        ctaPreference: 'Book an audit',
+      }),
+      studioCalendarBrief: JSON.stringify({ mode: 'standalone', platform: 'LinkedIn' }),
+      studioLengthSpec: 'SPOOFED_LENGTH_SPEC_SHOULD_BE_IGNORED',
+    });
+
+    assert.equal(compiled.combinedPromptText.includes('SPOOFED_LENGTH_SPEC_SHOULD_BE_IGNORED'), false);
+    assert.ok(compiled.combinedPromptText.includes(`Selected Length: ${contentLength.toUpperCase()}`));
+    assert.ok(compiled.combinedPromptText.length <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET);
+    assert.ok(compiled.combinedPromptText.length < ENGINE_MAX_PROMPT_LENGTH);
+    assert.equal(typeof compiled.maxOutputTokens, 'number');
+    compiledTokensByLength[contentLength] = compiled.maxOutputTokens!;
+  }
+
+  assert.ok(compiledTokensByLength.short < compiledTokensByLength.medium);
+  assert.ok(compiledTokensByLength.medium < compiledTokensByLength.long);
+  assert.ok(compiledTokensByLength.long >= 7000);
+
+  // Non-Content-Studio prompts do NOT get a studio maxOutputTokens override
+  const foundationDef = resolveExecutablePrompt('brand_foundation_synthesis');
+  const foundationVerified = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: [],
+  });
+  const foundationCompiled = compilePromptTemplate(foundationDef, foundationVerified);
+  assert.equal(foundationCompiled.maxOutputTokens, undefined);
+
+  // Refinement prompt honors expand vs shorten vs adapt_platform (X / Twitter vs Blog / Website)
+  const expandCompiled = compilePromptTemplate(refineDef, verified, {
+    refinementAction: 'expand',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'LinkedIn',
+      formatCategory: 'educational_post',
+      contentLength: 'long',
+    }),
+    existingDraft: JSON.stringify({ title: 'Draft', hook: 'Hook', mainCopy: 'Short body.' }),
+  });
+  assert.ok(expandCompiled.combinedPromptText.includes('Refinement Length Mode (EXPAND)'));
+  assert.ok(expandCompiled.combinedPromptText.includes('300–450 words'));
+
+  const shortenCompiled = compilePromptTemplate(refineDef, verified, {
+    refinementAction: 'shorten',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'LinkedIn',
+      formatCategory: 'educational_post',
+      contentLength: 'long',
+    }),
+    existingDraft: JSON.stringify({ title: 'Draft', hook: 'Hook', mainCopy: 'Long body.' }),
+  });
+  assert.ok(shortenCompiled.combinedPromptText.includes('Refinement Length Mode (SHORTEN)'));
+  assert.ok((shortenCompiled.maxOutputTokens ?? 0) < (expandCompiled.maxOutputTokens ?? 0));
+
+  const adaptXCompiled = compilePromptTemplate(refineDef, verified, {
+    refinementAction: 'adapt_platform',
+    targetPlatform: 'X / Twitter',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'X / Twitter',
+      formatCategory: 'platform_adaptation',
+      contentLength: 'short',
+    }),
+    existingDraft: JSON.stringify({ title: 'Draft', hook: 'Hook', mainCopy: 'Medium body.' }),
+  });
+  assert.ok(adaptXCompiled.combinedPromptText.includes('30–50 words'));
+
+  // executePrompt forwards maxOutputTokens to executeAi
+  let forwardedMaxOutputTokens: number | undefined;
+  const execResult = await executePrompt({
+    promptId: 'content_studio_generate_asset',
+    brandId: brand.id,
+    brand,
+    expectedOwnerUserId: brand.userId,
+    strategyModules,
+    variables: {
+      studioGenerationOptions: {
+        platform: 'LinkedIn',
+        formatCategory: 'social_post',
+        contentLength: 'long',
+      },
+      studioCalendarBrief: { mode: 'standalone', platform: 'LinkedIn' },
+    },
+    executeAi: async (req) => {
+      forwardedMaxOutputTokens = req.maxOutputTokens;
+      return {
+        text: JSON.stringify({
+          suppliedFactsUsed: ['Solstice Health'],
+          missingContextNotes: [],
+          researchCaveat: 'Human review required.',
+          aiSuggestions: { creativeRationale: 'Long depth.', platformBestPracticesApplied: ['Clear spacing'] },
+          asset: {
+            title: 'Long Depth Test',
+            hook: 'Hook line.',
+            alternativeHooks: ['Alt 1'],
+            mainCopy: 'Body copy.',
+            cta: 'CTA.',
+            hashtags: ['#Health'],
+            visualDirection: 'Clean',
+          },
+        }),
+        model: 'gemini-4-hydrogen',
+        generatedAt: '2026-11-30T00:00:00.000Z',
+      };
+    },
+  });
+  assert.equal(execResult.status, 'success');
+  assert.equal(forwardedMaxOutputTokens, 2800);
+});
+
+
 
 
 

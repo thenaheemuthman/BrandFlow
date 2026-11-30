@@ -49,6 +49,8 @@ export const MIN_FALLBACK_BUDGET_MS = 6_000;
 export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 45_000;
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 120_000;
 export const MAX_INLINE_RATE_LIMIT_WAIT_MS = 6_000;
+export const MIN_MAX_OUTPUT_TOKENS = 256;
+export const MAX_MAX_OUTPUT_TOKENS = 8_192;
 
 export interface ValidatedAiGenerateInput {
   prompt: string;
@@ -56,6 +58,7 @@ export interface ValidatedAiGenerateInput {
   model: AllowedGeminiModel;
   responseMimeType?: AiResponseMimeType;
   responseSchema?: Record<string, unknown>;
+  maxOutputTokens?: number;
 }
 
 export interface ValidatedVoiceTranscribeInput {
@@ -81,6 +84,7 @@ export interface GeminiClientLike {
         abortSignal?: AbortSignal;
         responseMimeType?: string;
         responseSchema?: Record<string, unknown>;
+        maxOutputTokens?: number;
         thinkingConfig?: {
           thinkingLevel?: ThinkingLevel;
         };
@@ -327,6 +331,22 @@ export function validateAiGenerateBody(
     responseSchema = schemaCheck.data;
   }
 
+  let maxOutputTokens: number | undefined;
+  if (raw.maxOutputTokens !== undefined && raw.maxOutputTokens !== null) {
+    if (
+      typeof raw.maxOutputTokens !== 'number' ||
+      !Number.isFinite(raw.maxOutputTokens) ||
+      !Number.isInteger(raw.maxOutputTokens) ||
+      raw.maxOutputTokens < MIN_MAX_OUTPUT_TOKENS ||
+      raw.maxOutputTokens > MAX_MAX_OUTPUT_TOKENS
+    ) {
+      return {
+        error: `maxOutputTokens must be an integer between ${MIN_MAX_OUTPUT_TOKENS} and ${MAX_MAX_OUTPUT_TOKENS}.`,
+      };
+    }
+    maxOutputTokens = raw.maxOutputTokens;
+  }
+
   return {
     data: {
       prompt,
@@ -334,6 +354,7 @@ export function validateAiGenerateBody(
       model,
       responseMimeType,
       responseSchema,
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     },
   };
 }
@@ -763,6 +784,7 @@ export async function generateGeminiContent(
       abortSignal: AbortSignal;
       responseMimeType?: string;
       responseSchema?: Record<string, unknown>;
+      maxOutputTokens?: number;
       thinkingConfig?: { thinkingLevel: ThinkingLevel };
     } = {
       abortSignal: controller.signal,
@@ -778,6 +800,10 @@ export async function generateGeminiContent(
 
     if (input.responseMimeType === 'application/json' && input.responseSchema) {
       config.responseSchema = input.responseSchema;
+    }
+
+    if (typeof input.maxOutputTokens === 'number') {
+      config.maxOutputTokens = input.maxOutputTokens;
     }
 
     try {

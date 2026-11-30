@@ -17,19 +17,25 @@ import {
   buildStudioRefineVariables,
   computeStudioAdaptationTargetPlatform,
   computeStudioStats,
+  countWords,
   createEmptyAssetBody,
+  evaluateContentLengthCompliance,
   extractStudioApprovedContext,
   fetchStudioWorkspaceSnapshot,
   filterContentAssets,
   formatAssetAsPlainText,
+  formatLengthOptionLabel,
   getPlatformCreativeGuidance,
   getStudioHandoffIdentityKey,
   inferFormatCategoryFromLabel,
   isAssetNotFoundError,
+  measureContentAssetLength,
   reconcileAssetsAfterUpsert,
   reconcileStateAfterAssetMissingOrDeleted,
   requiresVersionSnapshotOnBodyEdit,
   resetStudioEditorRefinementState,
+  resolveContentLengthTarget,
+  resolveStudioMaxOutputTokens,
   shouldProcessStudioHandoff,
   shouldReloadStudioWorkspace,
   validateContentStudioHandoffPayload,
@@ -758,4 +764,209 @@ test('DEF-12: computeStudioAdaptationTargetPlatform and resetStudioEditorRefinem
   assert.equal(resetState.selectedSectionText, '');
   assert.equal(resetState.targetTone, 'Confident Authority');
 });
+
+test('Content Length Intelligence defines strictly increasing measurable targets across all 8 formats and platform adaptations', () => {
+  const formats = CONTENT_ASSET_FORMAT_CATEGORIES.map((f) => f.value);
+  for (const formatCategory of formats) {
+    const shortSpec = resolveContentLengthTarget({ formatCategory, contentLength: 'short', platform: 'LinkedIn' });
+    const medSpec = resolveContentLengthTarget({ formatCategory, contentLength: 'medium', platform: 'LinkedIn' });
+    const longSpec = resolveContentLengthTarget({ formatCategory, contentLength: 'long', platform: 'LinkedIn' });
+
+    assert.ok(shortSpec.minWords < medSpec.minWords, `${formatCategory} short minWords < medium`);
+    assert.ok(medSpec.minWords < longSpec.minWords, `${formatCategory} medium minWords < long`);
+    assert.ok(shortSpec.maxWords < medSpec.maxWords, `${formatCategory} short maxWords < medium`);
+    assert.ok(medSpec.maxWords < longSpec.maxWords, `${formatCategory} medium maxWords < long`);
+    assert.ok(
+      shortSpec.maxOutputTokens < medSpec.maxOutputTokens &&
+        medSpec.maxOutputTokens < longSpec.maxOutputTokens,
+      `${formatCategory} tokens strictly increase Short < Medium < Long`,
+    );
+  }
+
+  // Platform adaptation overrides honor X/Twitter vs Blog vs TikTok constraints
+  const xShort = resolveContentLengthTarget({
+    formatCategory: 'platform_adaptation',
+    contentLength: 'short',
+    platform: 'X / Twitter',
+  });
+  const xLong = resolveContentLengthTarget({
+    formatCategory: 'platform_adaptation',
+    contentLength: 'long',
+    platform: 'X / Twitter',
+  });
+  const blogLong = resolveContentLengthTarget({
+    formatCategory: 'platform_adaptation',
+    contentLength: 'long',
+    platform: 'Blog / Website',
+  });
+  assert.equal(xShort.minWords, 30);
+  assert.equal(xShort.maxWords, 50);
+  assert.ok(xLong.minWords > xShort.maxWords);
+  assert.ok(blogLong.minWords >= 750);
+
+  // Format-aware dropdown labels reflect exact format metrics
+  assert.equal(formatLengthOptionLabel('short', 'social_post', 'LinkedIn'), 'Short — 60–100 words');
+  assert.equal(
+    formatLengthOptionLabel('long', 'long_form_article', 'Blog / Website'),
+    'Long — 1,500–2,000 words (5–7 sections)',
+  );
+  assert.equal(
+    formatLengthOptionLabel('medium', 'carousel', 'LinkedIn'),
+    'Medium — 5–6 slides (140–260 slide words)',
+  );
+  assert.equal(
+    formatLengthOptionLabel('long', 'short_video_script', 'TikTok'),
+    'Long — 45–65s · 5–7 scenes (120–175 spoken words)',
+  );
+
+  // Refine token adjustment respects shorten/expand actions
+  const normalTokens = resolveStudioMaxOutputTokens({
+    formatCategory: 'long_form_article',
+    contentLength: 'medium',
+  });
+  const expandTokens = resolveStudioMaxOutputTokens({
+    formatCategory: 'long_form_article',
+    contentLength: 'medium',
+    refinementAction: 'expand',
+  });
+  const shortenTokens = resolveStudioMaxOutputTokens({
+    formatCategory: 'long_form_article',
+    contentLength: 'medium',
+    refinementAction: 'shorten',
+  });
+  assert.ok(expandTokens > normalTokens);
+  assert.ok(shortenTokens < normalTokens);
+});
+
+test('measureContentAssetLength excludes non-copy metadata and evaluateContentLengthCompliance handles all formats accurately', () => {
+  const words = (n: number, prefix = 'word') =>
+    Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`).join(' ');
+
+  // Hashtags, alternativeHooks, visualDirection, adaptationNotes, and grounding arrays must NOT inflate wordCount
+  const measuredSocial = measureContentAssetLength(
+    {
+      hook: words(10, 'hookword'),
+      mainCopy: words(110, 'bodyword'),
+      cta: words(10, 'ctaword'),
+      alternativeHooks: [words(40, 'althook'), words(40, 'althookb')],
+      hashtags: ['#One', '#Two', '#Three', '#Four', '#Five'],
+      visualDirection: words(50, 'vis'),
+      adaptationNotes: words(40, 'adapt'),
+      suppliedFactsUsed: [words(30, 'fact')],
+      missingContextNotes: [words(30, 'missing')],
+      researchCaveat: words(25, 'caveat'),
+    },
+    'social_post',
+  );
+  assert.equal(measuredSocial.wordCount, 130);
+
+  // Deduplication: if hook is already repeated inside mainCopy, do not double-count it
+  const sharedHook = 'Every founder hits a positioning wall before growth stalls';
+  const deduped = measureContentAssetLength(
+    {
+      hook: sharedHook,
+      mainCopy: `${sharedHook}. ${words(70)}`,
+      cta: 'Reply AUDIT below.',
+    },
+    'social_post',
+  );
+  assert.equal(deduped.wordCount, countWords(`${sharedHook}. ${words(70)}`) + 3);
+
+  // Compliance evaluation tiers: within_target vs slightly_short vs substantially_short vs above_target
+  const medWithin = evaluateContentLengthCompliance(
+    { hook: words(12, 'hk'), mainCopy: words(120, 'bd'), cta: words(8, 'ct') },
+    { formatCategory: 'social_post', contentLength: 'medium', platform: 'LinkedIn' },
+  );
+  assert.equal(medWithin.status, 'within_target');
+  assert.equal(medWithin.needsExpansion, false);
+
+  const medSlightlyShort = evaluateContentLengthCompliance(
+    { hook: words(10, 'hk'), mainCopy: words(90, 'bd'), cta: words(8, 'ct') }, // 108 words (>= 102 softMin, < 120 min)
+    { formatCategory: 'social_post', contentLength: 'medium', platform: 'LinkedIn' },
+  );
+  assert.equal(medSlightlyShort.status, 'slightly_short');
+  assert.equal(medSlightlyShort.needsExpansion, false);
+  assert.equal(medSlightlyShort.meetsTarget, true);
+
+  const medSubstantiallyShort = evaluateContentLengthCompliance(
+    { hook: words(8, 'hk'), mainCopy: words(45, 'bd'), cta: words(5, 'ct') }, // 58 words (< 102 softMin)
+    { formatCategory: 'social_post', contentLength: 'medium', platform: 'LinkedIn' },
+  );
+  assert.equal(medSubstantiallyShort.status, 'substantially_short');
+  assert.equal(medSubstantiallyShort.needsExpansion, true);
+  assert.ok(medSubstantiallyShort.notice);
+
+  // Long-form article counts intro + articleSections
+  const longArticle = evaluateContentLengthCompliance(
+    {
+      mainCopy: words(180, 'intro'),
+      articleSections: Array.from({ length: 6 }, (_, i) => ({
+        heading: `Section Heading ${i + 1} Insight`,
+        body: words(240, `sec${i}`),
+      })),
+    },
+    { formatCategory: 'long_form_article', contentLength: 'long', platform: 'Blog / Website' },
+  );
+  assert.equal(longArticle.sectionCount, 6);
+  assert.equal(longArticle.status, 'within_target');
+  assert.equal(longArticle.needsExpansion, false);
+
+  // Carousel checks slide count and excludes visualCue from slideWordCount
+  const shortCarouselTooFewSlides = evaluateContentLengthCompliance(
+    {
+      carouselSlides: [
+        { slideNumber: 1, headline: words(5, 'hl'), body: words(30, 'sb'), visualCue: words(40, 'vc') },
+        { slideNumber: 2, headline: words(5, 'hlb'), body: words(35, 'sbb'), visualCue: words(40, 'vcb') },
+      ],
+    },
+    { formatCategory: 'carousel', contentLength: 'medium', platform: 'LinkedIn' },
+  );
+  assert.equal(shortCarouselTooFewSlides.slideCount, 2);
+  assert.equal(shortCarouselTooFewSlides.slideWordCount, 75);
+  assert.equal(shortCarouselTooFewSlides.status, 'substantially_short');
+  assert.equal(shortCarouselTooFewSlides.needsExpansion, true);
+
+  // Short video script excludes scene.visual and checks scenes, duration, and spoken dialogue
+  const longVideoCompliant = evaluateContentLengthCompliance(
+    {
+      videoScript: {
+        hook: words(10, 'vhk'),
+        scenes: Array.from({ length: 6 }, (_, i) => ({
+          sceneNumber: i + 1,
+          visual: words(35, `vis${i}`), // must not be counted
+          dialogue: words(22, `dlg${i}`),
+          durationHint: '9s',
+        })),
+        cta: words(8, 'vct'),
+      },
+    },
+    { formatCategory: 'short_video_script', contentLength: 'long', platform: 'TikTok' },
+  );
+  assert.equal(longVideoCompliant.sceneCount, 6);
+  assert.equal(longVideoCompliant.dialogueWordCount, 150);
+  assert.equal(longVideoCompliant.estimatedDurationSeconds, 54);
+  assert.equal(longVideoCompliant.status, 'within_target');
+
+  // buildStudioRefineVariables falls back cleanly to asset.contentLength
+  const brand = makeBrand();
+  const refineVars = buildStudioRefineVariables(
+    {
+      title: 'Test Asset',
+      platform: 'LinkedIn',
+      formatCategory: 'educational_post',
+      formatLabel: 'Educational / Informative Post',
+      contentLength: 'long',
+      body: createEmptyAssetBody(),
+      generationOptions: {
+        ...buildDefaultGenerationOptions(extractStudioApprovedContext(brand, []), null),
+        contentLength: undefined as unknown as 'medium',
+      },
+      handoffSnapshot: null,
+    },
+    'regenerate',
+  );
+  const parsedOpts = refineVars.studioGenerationOptions as { contentLength: string };
+  assert.equal(parsedOpts.contentLength, 'long');
+});
+
 

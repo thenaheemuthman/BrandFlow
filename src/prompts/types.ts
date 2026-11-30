@@ -5,6 +5,7 @@ import type {
   BrandStrategyModule,
   StrategyModuleKey,
 } from '../types/brand.ts';
+import type { ContentLengthEvaluation } from '../utils/contentLengthSpec.ts';
 
 export type PromptStatus = 'draft' | 'active' | 'deprecated';
 
@@ -131,6 +132,7 @@ export interface CompiledPromptPayload {
   compiledUserPrompt: string;
   combinedPromptText: string;
   contextPayload: Record<string, unknown>;
+  maxOutputTokens?: number;
 }
 
 export interface PromptExecutionMetadata {
@@ -155,6 +157,7 @@ export interface PromptExecutionSuccess<TOutput = Record<string, unknown>> {
   rawText: string;
   output: TOutput;
   metadata: PromptExecutionMetadata;
+  lengthValidation?: ContentLengthEvaluation;
   canSave: true;
 }
 

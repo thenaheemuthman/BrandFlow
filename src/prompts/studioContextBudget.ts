@@ -401,15 +401,24 @@ function compactStudioOptionsVariable(
     const parsed: unknown = JSON.parse(raw);
     if (isRecord(parsed)) {
       const maxField = tier === 'ultra' ? 90 : tier === 'minimal' ? 140 : tier === 'lean' ? 200 : 280;
+      const verbatimKeys = new Set(['platform', 'formatCategory', 'formatLabel', 'contentLength']);
       const cleaned: Record<string, unknown> = {};
       for (const [key, val] of Object.entries(parsed)) {
         if (typeof val === 'string') {
           const t = asTrimmedString(val);
           if (t) {
-            cleaned[key] = trimSentenceBounded(
-              t,
-              key === 'additionalInstructions' ? (tier === 'ultra' ? 140 : tier === 'minimal' ? 220 : 360) : maxField,
-            );
+            cleaned[key] = verbatimKeys.has(key)
+              ? t
+              : trimSentenceBounded(
+                  t,
+                  key === 'additionalInstructions'
+                    ? tier === 'ultra'
+                      ? 140
+                      : tier === 'minimal'
+                        ? 220
+                        : 360
+                    : maxField,
+                );
           }
         } else if (Array.isArray(val)) {
           const arr = trimStringArray(val, tier === 'ultra' ? 3 : 5, 70);
@@ -509,7 +518,7 @@ function compactExistingDraftVariable(
  *   1. Brand Foundation & Brand Messaging (identity, positioning, value prop, pillars, voice)
  *   2. Target Audience & Customer Intelligence (personas, pain points, interests)
  *   3. Selected Calendar Entry / Handoff Brief
- *   4. Platform & Format Requirements + User Generation Options
+ *   4. Platform & Format Requirements + User Generation Options & Length Spec
  *   5. Approved Marketing & Content Strategy context
  * Guarantees valid JSON strings and targets <= 9,500 chars (well below the 12,000 hard limit).
  */
@@ -555,11 +564,18 @@ export function optimizeContentStudioPromptVariables(
       tier,
     );
 
-    // Priority 4: Platform & Format Requirements + User Generation Options
+    // Priority 4: Platform & Format Requirements + User Generation Options & Length Spec
     candidate.studioGenerationOptions = compactStudioOptionsVariable(
       resolvedVariables.studioGenerationOptions,
       tier,
     );
+    if (
+      tier === 'ultra' &&
+      typeof candidate.studioLengthSpec === 'string' &&
+      candidate.studioLengthSpec.length > 480
+    ) {
+      candidate.studioLengthSpec = trimSentenceBounded(candidate.studioLengthSpec, 480);
+    }
 
     // Priority 5: Approved Marketing & Content Strategy context
     candidate.studioStrategyContext = JSON.stringify(

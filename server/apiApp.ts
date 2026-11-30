@@ -13,12 +13,15 @@ import {
 } from './storage.ts';
 import {
   AI_REQUEST_BODY_LIMIT,
+  DEFAULT_AI_TIMEOUT_MS,
+  DEFAULT_GEMINI_MODEL,
   GeminiConfigError,
   GeminiProviderError,
   GeminiTimeoutError,
   GeminiVoiceValidationError,
   VOICE_REQUEST_BODY_LIMIT,
   generateGeminiContent,
+  getModelRateLimitCooldownRemainingMs,
   transcribeAndRefineAudio,
   validateAiGenerateBody,
   validateVoiceTranscribeBody,
@@ -45,11 +48,51 @@ import {
   PromptStatusError,
   executePrompt,
 } from '../src/prompts/index.ts';
+import {
+  evaluateContentLengthCompliance,
+  resolveContentLengthTarget,
+} from '../src/utils/contentLengthSpec.ts';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function isValidBrandId(id: string): boolean {
   return UUID_REGEX.test(id.trim());
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseStudioLengthOptionsFromVariables(
+  variables: Record<string, unknown> | undefined,
+): {
+  formatCategory?: string;
+  contentLength?: string;
+  platform?: string;
+  toneOfVoice?: string;
+} {
+  if (!variables) return {};
+  let parsed: Record<string, unknown> | null = null;
+  const raw = variables.studioGenerationOptions;
+  if (isPlainRecord(raw)) {
+    parsed = raw;
+  } else if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const candidate: unknown = JSON.parse(raw);
+      if (isPlainRecord(candidate)) {
+        parsed = candidate;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed) return {};
+  return {
+    formatCategory: typeof parsed.formatCategory === 'string' ? parsed.formatCategory : undefined,
+    contentLength: typeof parsed.contentLength === 'string' ? parsed.contentLength : undefined,
+    platform: typeof parsed.platform === 'string' ? parsed.platform : undefined,
+    toneOfVoice: typeof parsed.toneOfVoice === 'string' ? parsed.toneOfVoice : undefined,
+  };
 }
 
 function validateUpsertModuleBody(
@@ -600,6 +643,14 @@ export function createApiApp(options?: CreateApiAppOptions) {
 
     const requestId = crypto.randomUUID();
     const startedAt = Date.now();
+    let clientDisconnected = false;
+    const onResClose = () => {
+      if (!res.writableFinished) {
+        clientDisconnected = true;
+      }
+    };
+    res.on('close', onResClose);
+
     try {
       const authReq = req as AuthenticatedRequest;
       const storage = resolveStorage(req);
@@ -613,6 +664,19 @@ export function createApiApp(options?: CreateApiAppOptions) {
         ? await storage.listBrandModules(brandId)
         : [];
 
+      const runAi = (aiRequest: Parameters<typeof validateAiGenerateBody>[0], stage: string) => {
+        const { data, error } = validateAiGenerateBody(aiRequest);
+        if (error || !data) {
+          throw new PromptCompilationError(error ?? 'Compiled prompt failed server validation.');
+        }
+        return generateAi(data, {
+          requestId,
+          brandId,
+          promptId,
+          stage,
+        });
+      };
+
       const result = await executePrompt({
         promptId,
         version,
@@ -621,18 +685,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
         expectedOwnerUserId: authReq.authenticatedUser?.id,
         strategyModules,
         variables,
-        executeAi: async (aiRequest) => {
-          const { data, error } = validateAiGenerateBody(aiRequest);
-          if (error || !data) {
-            throw new PromptCompilationError(error ?? 'Compiled prompt failed server validation.');
-          }
-          return generateAi(data, {
-            requestId,
-            brandId,
-            promptId,
-            stage: 'execute_prompt',
-          });
-        },
+        executeAi: (aiRequest) => runAi(aiRequest, 'execute_prompt'),
       });
 
       const elapsedMs = Math.max(0, Date.now() - startedAt);
@@ -661,6 +714,138 @@ export function createApiApp(options?: CreateApiAppOptions) {
           requestId,
         });
         return;
+      }
+
+      if (promptId === 'content_studio_generate_asset' && result.status === 'success') {
+        const studioOpts = parseStudioLengthOptionsFromVariables(variables);
+        const rawAsset = isPlainRecord(result.output.asset)
+          ? (result.output.asset as Record<string, unknown>)
+          : {};
+        const initialEval = evaluateContentLengthCompliance(rawAsset, studioOpts);
+
+        const remainingBudgetMs = DEFAULT_AI_TIMEOUT_MS - elapsedMs;
+        const primaryCooldownMs = getModelRateLimitCooldownRemainingMs(DEFAULT_GEMINI_MODEL);
+        const canRunBoundedExpansion =
+          initialEval.needsExpansion &&
+          !clientDisconnected &&
+          remainingBudgetMs >= 18_000 &&
+          primaryCooldownMs === 0;
+
+        if (canRunBoundedExpansion) {
+          const targetSpec = resolveContentLengthTarget(studioOpts);
+          try {
+            const expansionResult = await executePrompt({
+              promptId: 'content_studio_refine_asset',
+              brandId,
+              brand,
+              expectedOwnerUserId: authReq.authenticatedUser?.id,
+              strategyModules,
+              variables: {
+                ...(variables ?? {}),
+                refinementAction: 'expand',
+                targetPlatform: targetSpec.platform,
+                targetTone: studioOpts.toneOfVoice || 'Clear and audience-focused',
+                refinementInstructions: `The initial ${targetSpec.targetLabel} draft measured ${initialEval.wordCount} words, below the ${targetSpec.targetRangeHint} target. Substantially deepen and expand the draft to satisfy ${targetSpec.structuralRule} using concrete sub-points, verified brand specifics, and practical reasoning — never fluff, repetition, or invented facts.`,
+                selectedSectionText: 'Not provided',
+                existingDraft: rawAsset,
+              },
+              executeAi: (aiRequest) => runAi(aiRequest, 'expand_short_studio_draft'),
+            });
+
+            if (expansionResult.status === 'success' && isPlainRecord(expansionResult.output.asset)) {
+              const expandedAsset = expansionResult.output.asset as Record<string, unknown>;
+              const expandedEval = evaluateContentLengthCompliance(expandedAsset, studioOpts);
+              const grewMeaningfully =
+                expandedEval.wordCount > initialEval.wordCount ||
+                (expandedEval.slideCount ?? 0) > (initialEval.slideCount ?? 0) ||
+                (expandedEval.sceneCount ?? 0) > (initialEval.sceneCount ?? 0);
+              const rawExpandedFacts = expansionResult.output.suppliedFactsUsed;
+              const hasFacts =
+                Array.isArray(rawExpandedFacts) && rawExpandedFacts.length > 0;
+
+              if (grewMeaningfully && hasFacts) {
+                const initialFacts = Array.isArray(result.output.suppliedFactsUsed)
+                  ? result.output.suppliedFactsUsed.filter((x): x is string => typeof x === 'string')
+                  : [];
+                const expandedFacts = rawExpandedFacts.filter(
+                  (x): x is string => typeof x === 'string',
+                );
+                const mergedFacts = Array.from(new Set([...initialFacts, ...expandedFacts]));
+                const mergedMissing = Array.isArray(expansionResult.output.missingContextNotes)
+                  ? expansionResult.output.missingContextNotes
+                  : result.output.missingContextNotes;
+                const baseSuggestions = isPlainRecord(result.output.aiSuggestions)
+                  ? result.output.aiSuggestions
+                  : {};
+
+                result.output = {
+                  ...result.output,
+                  suppliedFactsUsed: mergedFacts,
+                  missingContextNotes: mergedMissing,
+                  researchCaveat:
+                    typeof expansionResult.output.researchCaveat === 'string' &&
+                    expansionResult.output.researchCaveat.trim()
+                      ? expansionResult.output.researchCaveat
+                      : result.output.researchCaveat,
+                  aiSuggestions: {
+                    ...baseSuggestions,
+                    creativeRationale:
+                      typeof baseSuggestions.creativeRationale === 'string'
+                        ? baseSuggestions.creativeRationale
+                        : 'Expanded depth to align with selected content length target.',
+                    platformBestPracticesApplied: Array.isArray(
+                      baseSuggestions.platformBestPracticesApplied,
+                    )
+                      ? baseSuggestions.platformBestPracticesApplied
+                      : [],
+                  },
+                  asset: expandedAsset,
+                };
+                result.model = expansionResult.model;
+                result.generatedAt = expansionResult.generatedAt;
+                result.metadata = {
+                  ...result.metadata,
+                  model: expansionResult.model,
+                  generatedAt: expansionResult.generatedAt,
+                };
+                result.lengthValidation = {
+                  ...expandedEval,
+                  expansionAttempted: true,
+                  expansionApplied: true,
+                  initialWordCount: initialEval.wordCount,
+                };
+              } else {
+                result.lengthValidation = {
+                  ...initialEval,
+                  expansionAttempted: true,
+                  expansionApplied: false,
+                  initialWordCount: initialEval.wordCount,
+                };
+              }
+            } else {
+              result.lengthValidation = {
+                ...initialEval,
+                expansionAttempted: true,
+                expansionApplied: false,
+                initialWordCount: initialEval.wordCount,
+              };
+            }
+          } catch {
+            // Non-blocking: return valid initial draft with clear lengthValidation notice
+            result.lengthValidation = {
+              ...initialEval,
+              expansionAttempted: true,
+              expansionApplied: false,
+              initialWordCount: initialEval.wordCount,
+            };
+          }
+        } else {
+          result.lengthValidation = {
+            ...initialEval,
+            expansionAttempted: false,
+            expansionApplied: false,
+          };
+        }
       }
 
       res.json(result);
@@ -719,6 +904,8 @@ export function createApiApp(options?: CreateApiAppOptions) {
         'Prompt execution failed due to an unexpected error.',
         { errorCategory: 'provider_unavailable', requestId },
       );
+    } finally {
+      res.off('close', onResClose);
     }
   });
 

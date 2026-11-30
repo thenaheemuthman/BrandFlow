@@ -10,7 +10,9 @@ import {
   GeminiProviderError,
   GeminiTimeoutError,
   MAX_CONTEXT_LENGTH,
+  MAX_MAX_OUTPUT_TOKENS,
   MAX_PROMPT_LENGTH,
+  MIN_MAX_OUTPUT_TOKENS,
   buildGeminiContents,
   clearGeminiRateLimitCooldowns,
   extractRetryAfterMs,
@@ -832,6 +834,72 @@ test('generateGeminiContent recovers from 429 rate limits via gemini-3.1-flash-l
 
   clearGeminiRateLimitCooldowns();
 });
+
+test('validateAiGenerateBody validates maxOutputTokens bounds and generateGeminiContent forwards config.maxOutputTokens', async () => {
+  assert.equal(
+    validateAiGenerateBody({
+      prompt: 'Valid prompt',
+      maxOutputTokens: 2800,
+    }).data?.maxOutputTokens,
+    2800,
+  );
+  assert.equal(
+    validateAiGenerateBody({
+      prompt: 'Valid prompt',
+    }).data?.maxOutputTokens,
+    undefined,
+  );
+  assert.ok(
+    validateAiGenerateBody({
+      prompt: 'Valid prompt',
+      maxOutputTokens: MIN_MAX_OUTPUT_TOKENS - 1,
+    }).error,
+  );
+  assert.ok(
+    validateAiGenerateBody({
+      prompt: 'Valid prompt',
+      maxOutputTokens: MAX_MAX_OUTPUT_TOKENS + 1,
+    }).error,
+  );
+  assert.ok(
+    validateAiGenerateBody({
+      prompt: 'Valid prompt',
+      maxOutputTokens: 1500.5,
+    }).error,
+  );
+  assert.ok(
+    validateAiGenerateBody({
+      prompt: 'Valid prompt',
+      maxOutputTokens: '2800',
+    }).error,
+  );
+
+  let seenConfig: { maxOutputTokens?: number; thinkingConfig?: { thinkingLevel?: ThinkingLevel } } | undefined;
+  await withEnv({ GEMINI_API_KEY: 'test-key-for-max-tokens' }, async () => {
+    const out = await generateGeminiContent(
+      {
+        prompt: 'Generate long-form article',
+        model: DEFAULT_GEMINI_MODEL,
+        maxOutputTokens: 7600,
+      },
+      {
+        clientFactory: () => ({
+          models: {
+            async generateContent(params) {
+              seenConfig = params.config;
+              return { text: 'Article response' };
+            },
+          },
+        }),
+      },
+    );
+    assert.equal(out.text, 'Article response');
+  });
+
+  assert.equal(seenConfig?.maxOutputTokens, 7600);
+  assert.equal(seenConfig?.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
+});
+
 
 
 

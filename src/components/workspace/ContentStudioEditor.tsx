@@ -28,10 +28,12 @@ import {
   CONTENT_ASSET_STATUSES,
   CONTENT_STUDIO_REFINEMENT_ACTIONS,
   computeStudioAdaptationTargetPlatform,
+  evaluateContentLengthCompliance,
   formatAssetAsPlainText,
   getFormatCategoryLabel,
   requiresVersionSnapshotOnBodyEdit,
   resetStudioEditorRefinementState,
+  type ContentLengthEvaluation,
 } from '../../utils/contentStudioLogic';
 import {
   buildContentStudioCopySnapshot,
@@ -50,6 +52,8 @@ interface ContentStudioEditorProps {
   refining: boolean;
   activeRefineAction: ContentStudioRefinementAction | null;
   refineError: string | null;
+  initialLengthValidation?: ContentLengthEvaluation;
+  onDismissLengthNotice?: () => void;
   onSaveDraft: (
     title: string,
     body: ContentAssetBody,
@@ -103,6 +107,8 @@ export function ContentStudioEditor({
   refining,
   activeRefineAction,
   refineError,
+  initialLengthValidation,
+  onDismissLengthNotice,
   onSaveDraft,
   onChangeStatus,
   onRefineWithAi,
@@ -320,6 +326,20 @@ export function ContentStudioEditor({
   }, [onDirtyChange]);
 
   const isProtected = requiresVersionSnapshotOnBodyEdit(asset.workflowStatus);
+
+  const liveLengthEvaluation = useMemo(
+    () =>
+      evaluateContentLengthCompliance(body, {
+        formatCategory: asset.formatCategory,
+        contentLength: asset.generationOptions?.contentLength ?? asset.contentLength,
+        platform: asset.platform,
+      }),
+    [body, asset.formatCategory, asset.generationOptions?.contentLength, asset.contentLength, asset.platform],
+  );
+
+  const showShortLengthNotice =
+    initialLengthValidation?.status === 'substantially_short' &&
+    liveLengthEvaluation.status === 'substantially_short';
 
   const updateBodyField = <K extends keyof ContentAssetBody>(
     key: K,
@@ -604,6 +624,8 @@ export function ContentStudioEditor({
                   <span className="tabular-nums">Scheduled {asset.scheduledDate}</span>
                 </>
               )}
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums text-slate-600">{liveLengthEvaluation.summary}</span>
             </div>
             <p className="mt-1 text-xs text-slate-500">
               {asset.contentPillar ? `Pillar: ${asset.contentPillar}` : 'Standalone brief'}
@@ -723,6 +745,35 @@ export function ContentStudioEditor({
         {isProtected && (
           <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900">
             This asset is currently <strong>{getStatusLabel(asset.workflowStatus)}</strong>. Saving copy edits or running AI refinements will automatically create a new draft version so the approved snapshot remains preserved in Version History.
+          </div>
+        )}
+
+        {showShortLengthNotice && (
+          <div className="mt-3 flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900 sm:flex-row sm:items-center sm:justify-between">
+            <span>
+              {initialLengthValidation?.notice ??
+                liveLengthEvaluation.notice ??
+                `Draft is currently shorter than the selected ${liveLengthEvaluation.contentLength} target (${liveLengthEvaluation.targetRangeHint}).`}
+            </span>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                disabled={refining || saving}
+                onClick={() => void handleTriggerRefine('expand')}
+                className="font-semibold text-amber-900 underline underline-offset-2 hover:text-amber-700 disabled:opacity-50 whitespace-nowrap"
+              >
+                {refining && activeRefineAction === 'expand' ? 'Expanding...' : 'Expand Draft'}
+              </button>
+              {onDismissLengthNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissLengthNotice}
+                  className="text-amber-800 hover:text-amber-950 whitespace-nowrap"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

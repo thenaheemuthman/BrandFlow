@@ -46,12 +46,15 @@ import {
   createEmptyAssetBody,
   extractStudioApprovedContext,
   fetchStudioWorkspaceSnapshot,
+  formatLengthOptionLabel,
   getFormatCategoryLabel,
   isAssetNotFoundError,
   reconcileAssetsAfterUpsert,
   reconcileStateAfterAssetMissingOrDeleted,
+  resolveContentLengthTarget,
   shouldProcessStudioHandoff,
   validateContentStudioHandoffPayload,
+  type ContentLengthEvaluation,
 } from '../../utils/contentStudioLogic';
 import {
   buildContentStudioComposerSnapshot,
@@ -163,6 +166,9 @@ export function ContentStudioView({
   const [busyAssetId, setBusyAssetId] = useState<string | null>(null);
   const [assetToDelete, setAssetToDelete] = useState<ContentAsset | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [lengthValidationByAssetId, setLengthValidationByAssetId] = useState<
+    Record<string, ContentLengthEvaluation | undefined>
+  >({});
 
   const brandId = brand.id;
 
@@ -190,6 +196,16 @@ export function ContentStudioView({
   const approvedContext = useMemo(
     () => extractStudioApprovedContext(brand, strategyModules),
     [brand, strategyModules],
+  );
+
+  const currentLengthTarget = useMemo(
+    () =>
+      resolveContentLengthTarget({
+        formatCategory: options.formatCategory,
+        contentLength: options.contentLength,
+        platform: options.platform,
+      }),
+    [options.formatCategory, options.contentLength, options.platform],
   );
 
   const stats = useMemo(() => computeStudioStats(assets), [assets]);
@@ -270,6 +286,7 @@ export function ContentStudioView({
     onDirtyChangeRef.current?.(false);
     setGenerateError(null);
     setRefineError(null);
+    setLengthValidationByAssetId({});
     setLoading(true);
     void loadWorkspaceData();
     return () => {
@@ -569,6 +586,10 @@ export function ContentStudioView({
       if (brandRef.current.id !== requestBrandId) return;
 
       setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      setLengthValidationByAssetId((prev) => ({
+        ...prev,
+        [asset.id]: result.lengthValidation,
+      }));
       setEditorDirty(false);
       setActiveAsset(asset);
       resetComposerClean();
@@ -685,6 +706,7 @@ export function ContentStudioView({
       if (brandRef.current.id !== requestBrandId) return false;
       setActiveAsset(asset);
       setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      setLengthValidationByAssetId((prev) => ({ ...prev, [targetAssetId]: undefined }));
       await onStudioChangedRef.current();
       onToastRef.current(
         'success',
@@ -816,6 +838,7 @@ export function ContentStudioView({
 
       setActiveAsset(asset);
       setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      setLengthValidationByAssetId((prev) => ({ ...prev, [targetAsset.id]: undefined }));
       await onStudioChangedRef.current();
       onToastRef.current(
         'success',
@@ -860,6 +883,7 @@ export function ContentStudioView({
       if (brandRef.current.id !== requestBrandId) return;
       setActiveAsset(asset);
       setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      setLengthValidationByAssetId((prev) => ({ ...prev, [targetAssetId]: undefined }));
       await onStudioChangedRef.current();
       onToastRef.current(
         'success',
@@ -1415,10 +1439,13 @@ export function ContentStudioView({
                   >
                     {CONTENT_LENGTH_OPTIONS.map((len) => (
                       <option key={len.value} value={len.value}>
-                        {len.label} — {len.hint}
+                        {formatLengthOptionLabel(len.value, options.formatCategory, options.platform)}
                       </option>
                     ))}
                   </select>
+                  <p className="mt-1.5 text-[11px] leading-snug text-slate-500">
+                    {currentLengthTarget.depthExpectation}
+                  </p>
                 </div>
 
                 <div>
@@ -1582,6 +1609,13 @@ export function ContentStudioView({
               refining={refining}
               activeRefineAction={activeRefineAction}
               refineError={refineError}
+              initialLengthValidation={lengthValidationByAssetId[activeAsset.id]}
+              onDismissLengthNotice={() =>
+                setLengthValidationByAssetId((prev) => ({
+                  ...prev,
+                  [activeAsset.id]: undefined,
+                }))
+              }
               onSaveDraft={handleSaveDraft}
               onChangeStatus={handleChangeStatus}
               onRefineWithAi={handleRefineWithAi}
