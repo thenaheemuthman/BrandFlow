@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Copy, PenTool, Trash2, X } from 'lucide-react';
 import type {
   Brand,
@@ -15,6 +15,12 @@ import {
   validateCalendarItemInput,
   type ApprovedCalendarContext,
 } from '../../utils/contentCalendarLogic';
+import {
+  buildCalendarItemSnapshot,
+  createBaselineSnapshot,
+  isSnapshotDirty,
+} from '../../utils/unsavedChanges';
+import { VoiceTextarea, VoiceTextInput } from '../voice';
 
 interface ContentCalendarItemDrawerProps {
   mode: 'create' | 'edit';
@@ -30,6 +36,16 @@ interface ContentCalendarItemDrawerProps {
   onDelete?: (item: ContentCalendarItem) => void;
   onOpenInContentStudio?: (payload: ContentStudioHandoffPayload) => void;
   onClose: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRequestConfirmDiscard?: (
+    onDiscard: () => void,
+    options?: {
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+    },
+  ) => void;
 }
 
 export function ContentCalendarItemDrawer({
@@ -46,6 +62,8 @@ export function ContentCalendarItemDrawer({
   onDelete,
   onOpenInContentStudio,
   onClose,
+  onDirtyChange,
+  onRequestConfirmDiscard,
 }: ContentCalendarItemDrawerProps) {
   const allowedPlatforms = useMemo(() => {
     const base =
@@ -105,6 +123,157 @@ export function ContentCalendarItemDrawer({
   const [error, setError] = useState<string | null>(null);
   const [showStudioHandoff, setShowStudioHandoff] = useState(false);
 
+  const currentSnapshot = useMemo(
+    () =>
+      buildCalendarItemSnapshot({
+        scheduledDate,
+        suggestedTime,
+        platform,
+        workflowStatus,
+        title,
+        contentPillar,
+        contentTheme,
+        contentFormat,
+        contentSeries,
+        targetAudience,
+        audiencePainPoint,
+        contentObjective,
+        relatedMarketingObjective,
+        coreMessage,
+        suggestedAngle,
+        intendedCta,
+        relevantKpi,
+        productionNotes,
+      }),
+    [
+      scheduledDate,
+      suggestedTime,
+      platform,
+      workflowStatus,
+      title,
+      contentPillar,
+      contentTheme,
+      contentFormat,
+      contentSeries,
+      targetAudience,
+      audiencePainPoint,
+      contentObjective,
+      relatedMarketingObjective,
+      coreMessage,
+      suggestedAngle,
+      intendedCta,
+      relevantKpi,
+      productionNotes,
+    ],
+  );
+
+  const [baselineSnapshot, setBaselineSnapshot] = useState<string>(() =>
+    createBaselineSnapshot(currentSnapshot),
+  );
+  const itemIdentityKey = `${mode}:${calendar.id}:${initialItem?.id ?? ''}:${initialItem?.updatedAt ?? ''}:${defaultDate ?? ''}`;
+  const prevItemIdentityRef = useRef(itemIdentityKey);
+
+  useEffect(() => {
+    if (prevItemIdentityRef.current === itemIdentityKey) {
+      return;
+    }
+    prevItemIdentityRef.current = itemIdentityKey;
+    const nextScheduledDate = initialItem?.scheduledDate ?? defaultDate ?? calendar.startDate;
+    const nextSuggestedTime =
+      initialItem?.suggestedTime ?? calendar.settings.preferredPostingTime ?? '09:00 AM';
+    const nextPlatform = initialItem?.platform ?? allowedPlatforms[0] ?? '';
+    const nextWorkflowStatus: CalendarWorkflowStatus = initialItem?.workflowStatus ?? 'planned';
+    const nextTitle = initialItem?.title ?? '';
+    const nextContentPillar =
+      initialItem?.contentPillar ?? approvedContext.approvedPillars[0] ?? '';
+    const nextContentTheme =
+      initialItem?.contentTheme ?? approvedContext.approvedThemes[0] ?? '';
+    const nextContentFormat =
+      initialItem?.contentFormat ?? approvedContext.approvedFormats[0] ?? '';
+    const nextContentSeries = initialItem?.contentSeries ?? '';
+    const nextTargetAudience =
+      initialItem?.targetAudience ?? approvedContext.approvedPersonas[0] ?? '';
+    const nextAudiencePainPoint = initialItem?.audiencePainPoint ?? '';
+    const nextContentObjective =
+      initialItem?.contentObjective ?? approvedContext.approvedContentObjectives[0] ?? '';
+    const nextRelatedMarketingObjective =
+      initialItem?.relatedMarketingObjective ??
+      approvedContext.approvedMarketingObjectives[0] ??
+      '';
+    const nextCoreMessage = initialItem?.coreMessage ?? '';
+    const nextSuggestedAngle = initialItem?.suggestedAngle ?? '';
+    const nextIntendedCta = initialItem?.intendedCta ?? '';
+    const nextRelevantKpi = initialItem?.relevantKpi ?? approvedContext.approvedKpis[0] ?? '';
+    const nextProductionNotes = initialItem?.productionNotes ?? '';
+
+    setScheduledDate(nextScheduledDate);
+    setSuggestedTime(nextSuggestedTime);
+    setPlatform(nextPlatform);
+    setWorkflowStatus(nextWorkflowStatus);
+    setTitle(nextTitle);
+    setContentPillar(nextContentPillar);
+    setContentTheme(nextContentTheme);
+    setContentFormat(nextContentFormat);
+    setContentSeries(nextContentSeries);
+    setTargetAudience(nextTargetAudience);
+    setAudiencePainPoint(nextAudiencePainPoint);
+    setContentObjective(nextContentObjective);
+    setRelatedMarketingObjective(nextRelatedMarketingObjective);
+    setCoreMessage(nextCoreMessage);
+    setSuggestedAngle(nextSuggestedAngle);
+    setIntendedCta(nextIntendedCta);
+    setRelevantKpi(nextRelevantKpi);
+    setProductionNotes(nextProductionNotes);
+    setError(null);
+    setBaselineSnapshot(
+      createBaselineSnapshot(
+        buildCalendarItemSnapshot({
+          scheduledDate: nextScheduledDate,
+          suggestedTime: nextSuggestedTime,
+          platform: nextPlatform,
+          workflowStatus: nextWorkflowStatus,
+          title: nextTitle,
+          contentPillar: nextContentPillar,
+          contentTheme: nextContentTheme,
+          contentFormat: nextContentFormat,
+          contentSeries: nextContentSeries,
+          targetAudience: nextTargetAudience,
+          audiencePainPoint: nextAudiencePainPoint,
+          contentObjective: nextContentObjective,
+          relatedMarketingObjective: nextRelatedMarketingObjective,
+          coreMessage: nextCoreMessage,
+          suggestedAngle: nextSuggestedAngle,
+          intendedCta: nextIntendedCta,
+          relevantKpi: nextRelevantKpi,
+          productionNotes: nextProductionNotes,
+        }),
+      ),
+    );
+  }, [
+    itemIdentityKey,
+    initialItem,
+    defaultDate,
+    calendar.startDate,
+    calendar.settings.preferredPostingTime,
+    allowedPlatforms,
+    approvedContext,
+  ]);
+
+  const dirty = useMemo(
+    () => isSnapshotDirty(currentSnapshot, baselineSnapshot),
+    [currentSnapshot, baselineSnapshot],
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
   const handoffPayload = useMemo(() => {
     if (mode !== 'edit' || !initialItem) return null;
     try {
@@ -113,6 +282,64 @@ export function ContentCalendarItemDrawer({
       return null;
     }
   }, [mode, brand, calendar, initialItem]);
+
+  const handleAttemptClose = () => {
+    if (saving) return;
+    if (!dirty || !onRequestConfirmDiscard) {
+      onDirtyChange?.(false);
+      onClose();
+      return;
+    }
+    onRequestConfirmDiscard(
+      () => {
+        onDirtyChange?.(false);
+        onClose();
+      },
+      {
+        title: 'Discard calendar entry changes?',
+        description:
+          'You have unsaved changes in this calendar entry. Closing now will discard your edits.',
+        confirmLabel: 'Discard Changes',
+      },
+    );
+  };
+
+  const handleAttemptOpenStudio = () => {
+    if (saving || !handoffPayload || !onOpenInContentStudio) return;
+    const proceed = () => {
+      onDirtyChange?.(false);
+      onOpenInContentStudio(handoffPayload);
+      onClose();
+    };
+    if (!dirty || !onRequestConfirmDiscard) {
+      proceed();
+      return;
+    }
+    onRequestConfirmDiscard(proceed, {
+      title: 'Discard unsaved edits and open Content Studio?',
+      description:
+        'You have unsaved changes in this calendar entry. Opening Content Studio now will discard your unsaved edits and use the last saved entry brief.',
+      confirmLabel: 'Discard & Open Studio',
+    });
+  };
+
+  const handleAttemptDuplicate = () => {
+    if (saving || !initialItem || !onDuplicate) return;
+    const proceed = () => {
+      onDirtyChange?.(false);
+      void onDuplicate(initialItem);
+    };
+    if (!dirty || !onRequestConfirmDiscard) {
+      proceed();
+      return;
+    }
+    onRequestConfirmDiscard(proceed, {
+      title: 'Discard unsaved edits and duplicate saved entry?',
+      description:
+        'Duplicating creates a copy of the saved calendar entry and closes this drawer, discarding your unsaved edits.',
+      confirmLabel: 'Discard & Duplicate',
+    });
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -140,7 +367,12 @@ export function ContentCalendarItemDrawer({
       source: mode === 'create' ? 'manual' : undefined,
     };
 
-    const validationError = validateCalendarItemInput(payload, allowedPlatforms);
+    const validationError = validateCalendarItemInput(
+      payload,
+      allowedPlatforms,
+      calendar.startDate,
+      calendar.endDate,
+    );
     if (validationError) {
       setError(validationError);
       return;
@@ -178,9 +410,10 @@ export function ContentCalendarItemDrawer({
 
           <button
             type="button"
-            onClick={onClose}
+            disabled={saving}
+            onClick={handleAttemptClose}
             aria-label="Close entry drawer"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-900"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -285,14 +518,18 @@ export function ContentCalendarItemDrawer({
             <label htmlFor="item-core-message" className="block text-xs font-semibold uppercase tracking-wider text-slate-600">
               Core Message / Planning Brief
             </label>
-            <textarea
+            <VoiceTextarea
               id="item-core-message"
               rows={3}
               required
               value={coreMessage}
-              onChange={(e) => setCoreMessage(e.target.value)}
+              onValueChange={setCoreMessage}
+              voiceLabel="Core Message / Planning Brief"
+              voiceModule="30-Day Content Calendar"
+              voiceBrandId={brand.id}
               placeholder="Key strategic takeaway for Content Studio drafting (not full copy)."
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+              containerClassName="mt-1.5"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
           </div>
 
@@ -446,11 +683,15 @@ export function ContentCalendarItemDrawer({
               <label htmlFor="item-angle" className="block text-xs font-semibold uppercase tracking-wider text-slate-600">
                 Suggested Angle / Hook Direction
               </label>
-              <input
+              <VoiceTextInput
                 id="item-angle"
                 value={suggestedAngle}
-                onChange={(e) => setSuggestedAngle(e.target.value)}
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                onValueChange={setSuggestedAngle}
+                voiceLabel="Suggested Angle / Hook Direction"
+                voiceModule="30-Day Content Calendar"
+                voiceBrandId={brand.id}
+                containerClassName="mt-1.5"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
               />
             </div>
 
@@ -488,12 +729,16 @@ export function ContentCalendarItemDrawer({
               <label htmlFor="item-notes" className="block text-xs font-semibold uppercase tracking-wider text-slate-600">
                 Production Notes
               </label>
-              <input
+              <VoiceTextInput
                 id="item-notes"
                 value={productionNotes}
-                onChange={(e) => setProductionNotes(e.target.value)}
+                onValueChange={setProductionNotes}
+                voiceLabel="Production Notes"
+                voiceModule="30-Day Content Calendar"
+                voiceBrandId={brand.id}
                 placeholder="Assets, proof points, or visual cue"
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
+                containerClassName="mt-1.5"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none"
               />
             </div>
           </div>
@@ -520,10 +765,7 @@ export function ContentCalendarItemDrawer({
                     <button
                       type="button"
                       disabled={saving}
-                      onClick={() => {
-                        onOpenInContentStudio(handoffPayload);
-                        onClose();
-                      }}
+                      onClick={handleAttemptOpenStudio}
                       className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
                     >
                       <span>Create in Content Studio</span>
@@ -556,7 +798,7 @@ export function ContentCalendarItemDrawer({
                 <button
                   type="button"
                   disabled={saving}
-                  onClick={() => onDuplicate(initialItem)}
+                  onClick={handleAttemptDuplicate}
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
                   <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -580,7 +822,7 @@ export function ContentCalendarItemDrawer({
               <button
                 type="button"
                 disabled={saving}
-                onClick={onClose}
+                onClick={handleAttemptClose}
                 className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
               >
                 Cancel

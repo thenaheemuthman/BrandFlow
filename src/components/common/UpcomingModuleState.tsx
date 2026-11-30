@@ -5,6 +5,7 @@ interface UpcomingModuleStateProps {
   icon: LucideIcon;
   title: string;
   phaseLabel?: string;
+  scopeHeading?: string;
   description: string;
   plannedCapabilities: string[];
   primaryActionLabel?: string;
@@ -14,7 +15,8 @@ interface UpcomingModuleStateProps {
 export function UpcomingModuleState({
   icon: Icon,
   title,
-  phaseLabel = 'Scheduled for Phase 2',
+  phaseLabel = 'Workspace Module Notice',
+  scopeHeading = 'Module capabilities',
   description,
   plannedCapabilities,
   primaryActionLabel,
@@ -44,7 +46,7 @@ export function UpcomingModuleState({
 
         <div className="mt-6 border-t border-slate-100 pt-5">
           <h3 className="text-xs font-semibold tracking-wide text-slate-500 uppercase">
-            Module scope in upcoming release
+            {scopeHeading}
           </h3>
           <ul className="mt-3 space-y-2.5 text-sm text-slate-700">
             {plannedCapabilities.map((item) => (

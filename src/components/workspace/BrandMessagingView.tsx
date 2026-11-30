@@ -21,6 +21,7 @@ import { api } from '../../services/api';
 import { executeBrandPrompt } from '../../services/promptExecution';
 import type { Brand, BrandStrategyModule, ModuleStatus } from '../../types/brand';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { VoiceTextarea } from '../voice';
 import { FOUNDATION_SECTIONS } from '../../utils/brandFoundationLogic';
 import {
   MESSAGING_SECTIONS,
@@ -43,12 +44,18 @@ import {
   type MessagingValidationErrors,
 } from '../../utils/brandMessagingLogic';
 
+import {
+  buildBrandMessagingSnapshot,
+} from '../../utils/unsavedChanges';
+import { useTrackedDraftState } from '../../utils/useUnsavedDraft';
+
 interface BrandMessagingViewProps {
   brand: Brand;
   onModuleSaved: (module: BrandStrategyModule) => void | Promise<void>;
   onToast: (type: 'success' | 'error', message: string) => void;
   onNavigateToBrandFoundation: () => void;
   onNavigateToBrandSettings: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function createItemId(prefix: string): string {
@@ -72,10 +79,27 @@ export function BrandMessagingView({
   onToast,
   onNavigateToBrandFoundation,
   onNavigateToBrandSettings,
+  onDirtyChange,
 }: BrandMessagingViewProps) {
-  const [messaging, setMessaging] = useState<BrandMessagingState>(() =>
-    createInitialBrandMessagingState(brand),
-  );
+  const [newAttributeInput, setNewAttributeInput] = useState<string>('');
+  const [newGuardrailInput, setNewGuardrailInput] = useState<string>('');
+
+  const {
+    state: messaging,
+    setDraftState: setMessaging,
+    markBaseline,
+    clearBaseline,
+    getSaveContext,
+    reconcileSaved,
+  } = useTrackedDraftState({
+    initialState: () => createInitialBrandMessagingState(brand),
+    brandId: brand.id,
+    buildSnapshot: (s) =>
+      buildBrandMessagingSnapshot(s, newAttributeInput, newGuardrailInput),
+    buildBaselineSnapshot: (s) => buildBrandMessagingSnapshot(s, '', ''),
+    onDirtyChange,
+  });
+
   const [foundationModule, setFoundationModule] = useState<BrandStrategyModule | null>(null);
   const [moduleStatus, setModuleStatus] = useState<ModuleStatus>(
     brand.moduleStatuses.brandMessaging ?? 'not_started',
@@ -94,9 +118,6 @@ export function BrandMessagingView({
   const [showRegenerateConfirm, setShowRegenerateConfirm] = useState<boolean>(false);
   const [showFoundationDetails, setShowFoundationDetails] = useState<boolean>(false);
 
-  const [newAttributeInput, setNewAttributeInput] = useState<string>('');
-  const [newGuardrailInput, setNewGuardrailInput] = useState<string>('');
-
   // Load Brand Foundation (prerequisite) and Brand Messaging strictly for the active brand
   useEffect(() => {
     let cancelled = false;
@@ -105,6 +126,9 @@ export function BrandMessagingView({
     setSectionErrors({});
     setMissingInfoNotice(null);
     setAiError(null);
+    setNewAttributeInput('');
+    setNewGuardrailInput('');
+    clearBaseline();
 
     api
       .listStrategyModules(brand.id)
@@ -124,7 +148,7 @@ export function BrandMessagingView({
           foundationCheck.approvedFoundation,
         );
 
-        setMessaging(hydrated);
+        markBaseline(hydrated);
         setModuleStatus(
           foundMessaging?.status ?? brand.moduleStatuses.brandMessaging ?? 'not_started',
         );
@@ -139,7 +163,7 @@ export function BrandMessagingView({
       .catch((err) => {
         if (cancelled) return;
         setFoundationModule(null);
-        setMessaging(createInitialBrandMessagingState(brand));
+        clearBaseline(createInitialBrandMessagingState(brand));
         setLoadError(
           err instanceof Error ? err.message : 'Unable to load Brand Messaging data.',
         );
@@ -151,7 +175,7 @@ export function BrandMessagingView({
     return () => {
       cancelled = true;
     };
-  }, [brand.id]);
+  }, [brand.id, clearBaseline, markBaseline]);
 
   const readiness = useMemo(() => {
     try {
@@ -178,13 +202,24 @@ export function BrandMessagingView({
     requestedStatus: ModuleStatus,
     successMessage?: string,
   ): Promise<boolean> => {
+    const saveContext = getSaveContext();
     setSaving(true);
     try {
       const payload = buildMessagingUpsertPayload(nextState, requestedStatus);
-      const { module } = await api.upsertStrategyModule(brand.id, 'brandMessaging', payload);
-      setMessaging(
-        hydrateBrandMessagingState(brand, module, readiness.approvedFoundation),
+      const { module } = await api.upsertStrategyModule(
+        saveContext.requestBrandId,
+        'brandMessaging',
+        payload,
       );
+      const refreshed = hydrateBrandMessagingState(
+        brand,
+        module,
+        readiness.approvedFoundation,
+      );
+      const outcome = reconcileSaved(refreshed, saveContext);
+      if (outcome.status === 'stale_brand') {
+        return false;
+      }
       setModuleStatus(module.status);
       await onModuleSaved(module);
       if (successMessage) {
@@ -860,11 +895,14 @@ export function BrandMessagingView({
               >
                 Approved / Working Core Value Proposition *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="core-value-prop-statement"
                 rows={4}
                 value={messaging.coreValueProposition.statement}
-                onChange={(e) => updateCoreValueProp({ statement: e.target.value })}
+                onValueChange={(next) => updateCoreValueProp({ statement: next })}
+                voiceLabel="Core Value Proposition"
+                voiceModule="Brand Messaging"
+                voiceBrandId={brand.id}
                 placeholder="State the concrete outcome customers gain and why it is credibly delivered by your brand."
                 className={inputClass(Boolean(sectionErrors.statement))}
               />
@@ -1059,19 +1097,22 @@ export function BrandMessagingView({
                       >
                         Supporting Summary *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         id={`pillar-summary-${pillar.id}`}
                         rows={2}
                         value={pillar.summary}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           updatePillars({
                             pillars: messaging.messagingPillars.pillars.map((item) =>
                               item.id === pillar.id
-                                ? { ...item, summary: e.target.value }
+                                ? { ...item, summary: next }
                                 : item,
                             ),
                           })
                         }
+                        voiceLabel={pillar.title ? `Pillar Summary: ${pillar.title}` : `Messaging Pillar ${idx + 1} Summary`}
+                        voiceModule="Brand Messaging"
+                        voiceBrandId={brand.id}
                         placeholder="Explain what this pillar communicates and how brand proof supports it."
                         className={inputClass(false)}
                       />
@@ -1508,19 +1549,22 @@ export function BrandMessagingView({
                       >
                         Tailored Messaging Angle *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         id={`angle-message-${angle.id}`}
                         rows={2}
                         value={angle.message}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           updateAudienceAngles({
                             angles: messaging.audienceAngles.angles.map((item) =>
                               item.id === angle.id
-                                ? { ...item, message: e.target.value }
+                                ? { ...item, message: next }
                                 : item,
                             ),
                           })
                         }
+                        voiceLabel={angle.audience ? `Audience Angle: ${angle.audience}` : `Audience Angle ${idx + 1}`}
+                        voiceModule="Brand Messaging"
+                        voiceBrandId={brand.id}
                         placeholder="What specific promise or framing resonates most with this segment?"
                         className={inputClass(false)}
                       />

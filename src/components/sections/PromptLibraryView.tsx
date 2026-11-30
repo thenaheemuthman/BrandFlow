@@ -25,12 +25,13 @@ export function PromptLibraryView({ onNavigate }: PromptLibraryViewProps) {
       <UpcomingModuleState
         icon={Library}
         title="Administrative Prompt Management"
-        phaseLabel="Administrative Feature — Deferred to Phase 2+"
-        description="System prompt orchestration for brand discovery, strategy synthesis, and content scoring will be managed here once server-side Gemini workflows are enabled."
+        phaseLabel="Administrative Overview — Code-Managed Prompt Registry"
+        scopeHeading="Active backend prompt governance"
+        description="Server-side Gemini workflows and versioned prompt templates are active in the backend prompt registry. An interactive browser editor for inspecting or editing system prompts is not enabled in this view."
         plannedCapabilities={[
-          'Versioned prompt templates per strategy and content workflow stage',
-          'Structured JSON output schemas and validation guardrails',
-          'Role-restricted access for workspace administrators',
+          'Versioned prompt templates are maintained in the server-side prompt registry for each strategy and content stage',
+          'Structured JSON output schemas and prompt/context character budgets are enforced on every execution',
+          'Prompt execution endpoints require verified workspace-owner authentication',
         ]}
         primaryActionLabel="Back to Dashboard"
         onPrimaryAction={() => onNavigate({ view: 'dashboard' })}

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ModuleStatus } from '../../types/brand';
+import { VoiceTextarea } from '../voice';
 import type {
   MarketingChannelItem,
   MarketingObjectiveItem,
@@ -493,10 +494,12 @@ export function ContentObjectivesPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={obj.description}
-                        onChange={(e) => onUpdateObjective(obj.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateObjective(obj.id, { description: next })}
+                        voiceModule="Content Strategy"
+                        voiceLabel="Content Objective Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -507,14 +510,16 @@ export function ContentObjectivesPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Target Audience Outcomes (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={obj.targetAudienceOutcomes.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateObjective(obj.id, {
-                            targetAudienceOutcomes: linesToArray(e.target.value),
+                            targetAudienceOutcomes: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Target Audience Outcomes"
                         placeholder="Understand how workflow audits expose hidden delays"
                         className={fieldClass(Boolean(errs.targetAudienceOutcomes))}
                       />
@@ -526,14 +531,16 @@ export function ContentObjectivesPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Desired Audience Actions (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={obj.desiredAudienceActions.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateObjective(obj.id, {
-                            desiredAudienceActions: linesToArray(e.target.value),
+                            desiredAudienceActions: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Desired Audience Actions"
                         placeholder="Subscribe to weekly teardown briefing"
                         className={fieldClass(Boolean(errs.desiredAudienceActions))}
                       />
@@ -876,10 +883,12 @@ export function ContentPillarsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={pillar.description}
-                        onChange={(e) => onUpdatePillar(pillar.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdatePillar(pillar.id, { description: next })}
+                        voiceModule="Content Strategy"
+                        voiceLabel="Content Pillar Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -890,12 +899,14 @@ export function ContentPillarsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Strategic Purpose *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={pillar.strategicPurpose}
-                        onChange={(e) =>
-                          onUpdatePillar(pillar.id, { strategicPurpose: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdatePillar(pillar.id, { strategicPurpose: next })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Content Pillar Strategic Purpose"
                         className={fieldClass(Boolean(errs.strategicPurpose))}
                       />
                       {errs.strategicPurpose && (
@@ -932,14 +943,16 @@ export function ContentPillarsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Relevant Interests &amp; Pain Points (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={pillar.relevantInterestsAndPainPoints.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdatePillar(pillar.id, {
-                            relevantInterestsAndPainPoints: linesToArray(e.target.value),
+                            relevantInterestsAndPainPoints: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Pillar Interests and Pain Points"
                         className={fieldClass(Boolean(errs.relevantInterestsAndPainPoints))}
                       />
                       {errs.relevantInterestsAndPainPoints && (
@@ -952,14 +965,16 @@ export function ContentPillarsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Key Brand Messages (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={pillar.keyMessages.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdatePillar(pillar.id, {
-                            keyMessages: linesToArray(e.target.value),
+                            keyMessages: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Pillar Key Brand Messages"
                         className={fieldClass(Boolean(errs.keyMessages))}
                       />
                       {errs.keyMessages && (
@@ -970,14 +985,16 @@ export function ContentPillarsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Supporting Topics (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={pillar.supportingTopics.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdatePillar(pillar.id, {
-                            supportingTopics: linesToArray(e.target.value),
+                            supportingTopics: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Pillar Supporting Topics"
                         className={fieldClass(Boolean(errs.supportingTopics))}
                       />
                       {errs.supportingTopics && (
@@ -1298,10 +1315,12 @@ export function ContentThemesPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={theme.description}
-                        onChange={(e) => onUpdateTheme(theme.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateTheme(theme.id, { description: next })}
+                        voiceModule="Content Strategy"
+                        voiceLabel="Content Theme Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -1707,10 +1726,12 @@ export function ContentFormatsSeriesPanel({
                         <label className="block text-xs font-semibold text-slate-700">
                           Strategic Purpose *
                         </label>
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={format.purpose}
-                          onChange={(e) => onUpdateFormat(format.id, { purpose: e.target.value })}
+                          onValueChange={(next) => onUpdateFormat(format.id, { purpose: next })}
+                          voiceModule="Content Strategy"
+                          voiceLabel="Content Format Purpose"
                           className={fieldClass(Boolean(errs.purpose))}
                         />
                         {errs.purpose && (
@@ -1721,14 +1742,16 @@ export function ContentFormatsSeriesPanel({
                         <label className="block text-xs font-semibold text-slate-700">
                           Suitable Platforms (one per line) *
                         </label>
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={format.suitablePlatforms.join('\n')}
-                          onChange={(e) =>
+                          onValueChange={(next) =>
                             onUpdateFormat(format.id, {
-                              suitablePlatforms: linesToArray(e.target.value),
+                              suitablePlatforms: linesToArray(next),
                             })
                           }
+                          voiceModule="Content Strategy"
+                          voiceLabel="Format Suitable Platforms"
                           placeholder={channelHint || 'LinkedIn\nEmail Newsletter'}
                           className={fieldClass(Boolean(errs.suitablePlatforms))}
                         />
@@ -1740,14 +1763,16 @@ export function ContentFormatsSeriesPanel({
                         <label className="block text-xs font-semibold text-slate-700">
                           Related Content Pillars (one per line) *
                         </label>
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={format.relatedPillarNames.join('\n')}
-                          onChange={(e) =>
+                          onValueChange={(next) =>
                             onUpdateFormat(format.id, {
-                              relatedPillarNames: linesToArray(e.target.value),
+                              relatedPillarNames: linesToArray(next),
                             })
                           }
+                          voiceModule="Content Strategy"
+                          voiceLabel="Format Related Pillars"
                           className={fieldClass(Boolean(errs.relatedPillarNames))}
                         />
                         {errs.relatedPillarNames && (
@@ -1944,12 +1969,14 @@ export function ContentFormatsSeriesPanel({
                         <label className="block text-xs font-semibold text-slate-700">
                           Series Description *
                         </label>
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={item.description}
-                          onChange={(e) =>
-                            onUpdateSeries(item.id, { description: e.target.value })
+                          onValueChange={(next) =>
+                            onUpdateSeries(item.id, { description: next })
                           }
+                          voiceModule="Content Strategy"
+                          voiceLabel="Content Series Description"
                           className={fieldClass(Boolean(errs.description))}
                         />
                         {errs.description && (
@@ -1990,14 +2017,16 @@ export function ContentFormatsSeriesPanel({
                         <label className="block text-xs font-semibold text-slate-700">
                           Suitable Platforms (one per line) *
                         </label>
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={item.suitablePlatforms.join('\n')}
-                          onChange={(e) =>
+                          onValueChange={(next) =>
                             onUpdateSeries(item.id, {
-                              suitablePlatforms: linesToArray(e.target.value),
+                              suitablePlatforms: linesToArray(next),
                             })
                           }
+                          voiceModule="Content Strategy"
+                          voiceLabel="Series Suitable Platforms"
                           className={fieldClass(Boolean(errs.suitablePlatforms))}
                         />
                         {errs.suitablePlatforms && (
@@ -2008,14 +2037,16 @@ export function ContentFormatsSeriesPanel({
                         <label className="block text-xs font-semibold text-slate-700">
                           Related Content Pillars (one per line) *
                         </label>
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={item.relatedPillarNames.join('\n')}
-                          onChange={(e) =>
+                          onValueChange={(next) =>
                             onUpdateSeries(item.id, {
-                              relatedPillarNames: linesToArray(e.target.value),
+                              relatedPillarNames: linesToArray(next),
                             })
                           }
+                          voiceModule="Content Strategy"
+                          voiceLabel="Series Related Pillars"
                           className={fieldClass(Boolean(errs.relatedPillarNames))}
                         />
                         {errs.relatedPillarNames && (
@@ -2367,12 +2398,14 @@ export function ContentDistributionPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Platform-Specific Considerations *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.platformConsiderations}
-                        onChange={(e) =>
-                          onUpdateDistribution(item.id, { platformConsiderations: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateDistribution(item.id, { platformConsiderations: next })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Platform-Specific Considerations"
                         className={fieldClass(Boolean(errs.platformConsiderations))}
                       />
                       {errs.platformConsiderations && (
@@ -2383,12 +2416,14 @@ export function ContentDistributionPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Distribution Approach *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.distributionApproach}
-                        onChange={(e) =>
-                          onUpdateDistribution(item.id, { distributionApproach: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateDistribution(item.id, { distributionApproach: next })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Distribution Approach"
                         className={fieldClass(Boolean(errs.distributionApproach))}
                       />
                       {errs.distributionApproach && (
@@ -2399,14 +2434,16 @@ export function ContentDistributionPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Content Mix (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.contentMix.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateDistribution(item.id, {
-                            contentMix: linesToArray(e.target.value),
+                            contentMix: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Distribution Content Mix"
                         className={fieldClass(Boolean(errs.contentMix))}
                       />
                       {errs.contentMix && (
@@ -2417,14 +2454,16 @@ export function ContentDistributionPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Repurposing Opportunities (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.repurposingOpportunities.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateDistribution(item.id, {
-                            repurposingOpportunities: linesToArray(e.target.value),
+                            repurposingOpportunities: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Repurposing Opportunities"
                         className={fieldClass(Boolean(errs.repurposingOpportunities))}
                       />
                       {errs.repurposingOpportunities && (
@@ -2724,14 +2763,16 @@ export function ContentGovernancePanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Quality Standards (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.qualityStandards.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateGovernance(item.id, {
-                            qualityStandards: linesToArray(e.target.value),
+                            qualityStandards: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Governance Quality Standards"
                         className={fieldClass(Boolean(errs.qualityStandards))}
                       />
                       {errs.qualityStandards && (
@@ -2742,14 +2783,16 @@ export function ContentGovernancePanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Editorial Guidelines (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.editorialGuidelines.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateGovernance(item.id, {
-                            editorialGuidelines: linesToArray(e.target.value),
+                            editorialGuidelines: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Governance Editorial Guidelines"
                         className={fieldClass(Boolean(errs.editorialGuidelines))}
                       />
                       {errs.editorialGuidelines && (
@@ -2760,12 +2803,14 @@ export function ContentGovernancePanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Brand Voice Compliance *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.brandVoiceCompliance}
-                        onChange={(e) =>
-                          onUpdateGovernance(item.id, { brandVoiceCompliance: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateGovernance(item.id, { brandVoiceCompliance: next })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Brand Voice Compliance"
                         className={fieldClass(Boolean(errs.brandVoiceCompliance))}
                       />
                       {errs.brandVoiceCompliance && (
@@ -2776,12 +2821,14 @@ export function ContentGovernancePanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Messaging Consistency *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.messagingConsistency}
-                        onChange={(e) =>
-                          onUpdateGovernance(item.id, { messagingConsistency: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateGovernance(item.id, { messagingConsistency: next })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="Messaging Consistency"
                         className={fieldClass(Boolean(errs.messagingConsistency))}
                       />
                       {errs.messagingConsistency && (
@@ -2828,14 +2875,16 @@ export function ContentGovernancePanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         KPI-Linked Performance Indicators (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.performanceIndicators.join('\n')}
-                        onChange={(e) =>
+                        onValueChange={(next) =>
                           onUpdateGovernance(item.id, {
-                            performanceIndicators: linesToArray(e.target.value),
+                            performanceIndicators: linesToArray(next),
                           })
                         }
+                        voiceModule="Content Strategy"
+                        voiceLabel="KPI-Linked Performance Indicators"
                         className={fieldClass(Boolean(errs.performanceIndicators))}
                       />
                       {errs.performanceIndicators && (

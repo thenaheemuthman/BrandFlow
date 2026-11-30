@@ -2,21 +2,29 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Brand, BrandStrategyModule } from '../types/brand.ts';
 import { parsePromptExecutionResponse } from '../services/promptResponseParser.ts';
-import { optimizeContentStrategyPromptVariables } from './contentContextBudget.ts';
+import {
+  optimizeContentStrategyPromptVariables,
+  projectContentSupplementalMessaging,
+} from './contentContextBudget.ts';
 import {
   CONTENT_CALENDAR_PROMPT_TARGET_BUDGET,
   optimizeContentCalendarPromptVariables,
 } from './calendarContextBudget.ts';
 import {
   CONTENT_STUDIO_PROMPT_TARGET_BUDGET,
+  compactStudioBrandSummary,
   optimizeContentStudioPromptVariables,
 } from './studioContextBudget.ts';
 import {
   BrandContextIsolationError,
+  CANONICAL_STRATEGY_MODULE_ORDER,
+  CUSTOMER_INTELLIGENCE_PROMPT_TARGET_BUDGET,
   DEFAULT_PROMPT_DEFINITIONS,
   DEFAULT_PROMPT_REGISTRY,
   ENGINE_MAX_CONTEXT_LENGTH,
   ENGINE_MAX_PROMPT_LENGTH,
+  PROMPT_UPSTREAM_MODULE_DEPENDENCIES,
+  PromptCompilationError,
   PromptNotFoundError,
   PromptRegistryError,
   PromptStatusError,
@@ -24,13 +32,16 @@ import {
   buildStrategyModuleUpsertInput,
   buildVerifiedBrandContext,
   compactApprovedList,
+  compactPersonasForAudienceInterests,
   compilePromptTemplate,
   createPromptRegistry,
   executePrompt,
+  getAllowedUpstreamModulesForPrompt,
   getPromptById,
   getPromptVersion,
   listPromptVersions,
   listPrompts,
+  optimizeCustomerIntelligencePromptVariables,
   parseStructuredJsonResponse,
   registerPromptVersion,
   resolveActivePromptVersion,
@@ -2974,6 +2985,1020 @@ test('Phase 2B Content Studio prompts (generate & refine) stay under 9500 target
     }
   }
 });
+
+test('DEF-02: compactStudioBrandSummary and Content Studio compiled prompts accurately map approved Foundation & Messaging fields', () => {
+  const brand = makeBrand();
+  const now = '2026-11-28T00:00:00.000Z';
+
+  // Fixture using canonical BrandFoundationData & BrandMessagingData field names
+  // including CoreValueItem objects, messagingPillars, voiceAndTone { attributes, guardrails },
+  // plus unapproved draft entries that must be stripped.
+  const foundationModule = makeStrategyModule({
+    id: 'mod-bf-def02',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'brandFoundation',
+    status: 'completed',
+    updatedAt: now,
+    content: {
+      purpose: {
+        statement: 'Help independent B2B founders turn expertise into category authority.',
+        approved: true,
+        updatedAt: now,
+      },
+      mission: {
+        statement: 'Eliminate generic content through disciplined strategy-first publishing.',
+        approved: true,
+        updatedAt: now,
+      },
+      vision: {
+        statement: 'UNAPPROVED_VISION_DRAFT_DO_NOT_LEAK',
+        approved: false,
+        updatedAt: now,
+      },
+      coreValues: {
+        values: [
+          {
+            id: 'cv-1',
+            name: 'Clarity First',
+            behaviors: 'Replace buzzwords with measurable buyer outcomes',
+            whyItMatters: 'Buyers trust precision',
+          },
+          {
+            id: 'cv-2',
+            name: 'Evidence Over Hype',
+            behaviors: 'Back every point with real practitioner cases',
+            whyItMatters: 'Builds durable authority',
+          },
+        ],
+        approved: true,
+        updatedAt: now,
+      },
+      positioning: {
+        statement: 'BrandFlow is the strategy-grounded execution partner for B2B service firms.',
+        differentiationAttributes: ['Research-led audits', 'Executive voice fidelity'],
+        approved: true,
+        updatedAt: now,
+      },
+      approvedSummary: {
+        purposeStatement: 'Help independent B2B founders turn expertise into category authority.',
+        missionStatement: 'Eliminate generic content through disciplined strategy-first publishing.',
+        visionStatement: 'Become the trusted operating system for B2B thought leadership.',
+        coreValues: [
+          {
+            id: 'cv-1',
+            name: 'Clarity First',
+            behaviors: 'Replace buzzwords with measurable buyer outcomes',
+            whyItMatters: 'Buyers trust precision',
+          },
+          {
+            id: 'cv-2',
+            name: 'Evidence Over Hype',
+            behaviors: 'Back every point with real practitioner cases',
+            whyItMatters: 'Builds durable authority',
+          },
+        ],
+        positioningStatement: 'BrandFlow is the strategy-grounded execution partner for B2B service firms.',
+        differentiationAttributes: ['Research-led audits', 'Executive voice fidelity'],
+        approvedAt: now,
+      },
+    },
+  });
+
+  const messagingModule = makeStrategyModule({
+    id: 'mod-bm-def02',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'brandMessaging',
+    status: 'completed',
+    updatedAt: now,
+    content: {
+      coreValueProposition: {
+        statement: 'Ship strategy-aligned B2B assets in hours while sounding unmistakably human.',
+        approved: true,
+        updatedAt: now,
+      },
+      messagingPillars: {
+        pillars: [
+          {
+            id: 'mp-1',
+            title: 'Strategy Before Volume',
+            summary: 'Every piece traces back to approved positioning.',
+            proofPoints: ['2x higher buyer recall'],
+          },
+          {
+            id: 'mp-2',
+            title: 'Founder-Grade Voice',
+            summary: 'Concrete practitioner insight without AI fluff.',
+            proofPoints: ['Zero generic filler'],
+          },
+        ],
+        approved: true,
+        updatedAt: now,
+      },
+      voiceAndTone: {
+        attributes: ['Direct', 'Analytical', 'Calm authority'],
+        guardrails: ['Never use empty hype adjectives', 'Lead with buyer consequences'],
+        approved: true,
+        updatedAt: now,
+      },
+      approvedSummary: {
+        coreValueProposition: 'Ship strategy-aligned B2B assets in hours while sounding unmistakably human.',
+        messagingPillars: [
+          {
+            id: 'mp-1',
+            title: 'Strategy Before Volume',
+            summary: 'Every piece traces back to approved positioning.',
+            proofPoints: ['2x higher buyer recall'],
+          },
+          {
+            id: 'mp-2',
+            title: 'Founder-Grade Voice',
+            summary: 'Concrete practitioner insight without AI fluff.',
+            proofPoints: ['Zero generic filler'],
+          },
+        ],
+        voiceAndTone: {
+          attributes: ['Direct', 'Analytical', 'Calm authority'],
+          guardrails: ['Never use empty hype adjectives', 'Lead with buyer consequences'],
+        },
+        audienceAngles: [],
+        approvedAt: now,
+      },
+    },
+  });
+
+  const verified = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: [foundationModule, messagingModule],
+  });
+
+  // 1. Direct projection checks across tiers
+  const fullSummary = compactStudioBrandSummary(verified, 'full') as {
+    brandName: string;
+    foundation: Record<string, unknown>;
+    messaging: Record<string, unknown>;
+  };
+  assert.equal(fullSummary.brandName, brand.brandName);
+  assert.match(String(fullSummary.foundation.positioning), /strategy-grounded execution partner/i);
+  assert.deepEqual(fullSummary.foundation.differentiationAttributes, [
+    'Research-led audits',
+    'Executive voice fidelity',
+  ]);
+  assert.match(String(fullSummary.foundation.mission), /disciplined strategy-first publishing/i);
+  assert.match(String(fullSummary.foundation.purpose), /category authority/i);
+  assert.deepEqual(fullSummary.foundation.coreValues, ['Clarity First', 'Evidence Over Hype']);
+
+  assert.match(
+    String(fullSummary.messaging.coreValueProposition),
+    /sound(ing)? unmistakably human/i,
+  );
+  assert.deepEqual(fullSummary.messaging.pillars, [
+    'Strategy Before Volume',
+    'Founder-Grade Voice',
+  ]);
+  const voiceObj = fullSummary.messaging.voiceAndTone as {
+    attributes: string[];
+    guardrails: string[];
+  };
+  assert.deepEqual(voiceObj.attributes, ['Direct', 'Analytical', 'Calm authority']);
+  assert.deepEqual(voiceObj.guardrails, [
+    'Never use empty hype adjectives',
+    'Lead with buyer consequences',
+  ]);
+
+  // Progressive compaction tiers still preserve valid fields cleanly
+  const minimalSummary = compactStudioBrandSummary(verified, 'minimal') as {
+    foundation: Record<string, unknown>;
+    messaging: Record<string, unknown>;
+  };
+  assert.ok(minimalSummary.foundation.mission);
+  assert.equal(minimalSummary.foundation.purpose, undefined);
+  assert.deepEqual(minimalSummary.foundation.coreValues, ['Clarity First', 'Evidence Over Hype']);
+
+  const ultraSummary = compactStudioBrandSummary(verified, 'ultra') as {
+    foundation: Record<string, unknown>;
+    messaging: Record<string, unknown>;
+  };
+  assert.ok(ultraSummary.foundation.positioning);
+  assert.ok(ultraSummary.messaging.coreValueProposition);
+
+  // 2. Partial in-progress approved Brand Foundation (no approvedSummary yet, plus unapproved section)
+  const partialFoundationMod = makeStrategyModule({
+    id: 'mod-bf-partial',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'brandFoundation',
+    status: 'in_progress',
+    updatedAt: now,
+    content: {
+      mission: { statement: 'Approved in-progress mission', approved: true, updatedAt: now },
+      purpose: { statement: 'UNAPPROVED_PURPOSE_SHOULD_NOT_APPEAR', approved: false, updatedAt: now },
+      coreValues: {
+        values: [{ id: 'v1', name: 'Rigorous Craft', behaviors: 'Test every detail', whyItMatters: 'Quality' }],
+        approved: true,
+        updatedAt: now,
+      },
+    },
+  });
+  const partialVerified = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: [partialFoundationMod],
+  });
+  const partialSummary = compactStudioBrandSummary(partialVerified, 'full') as {
+    foundation: Record<string, unknown>;
+    messaging?: Record<string, unknown>;
+  };
+  assert.equal(partialSummary.foundation.mission, 'Approved in-progress mission');
+  assert.equal(partialSummary.foundation.purpose, undefined);
+  assert.deepEqual(partialSummary.foundation.coreValues, ['Rigorous Craft']);
+  assert.equal(partialSummary.messaging, undefined);
+
+  // 3. End-to-end compiled Content Studio generate & refine prompts contain mapped fields and exclude unapproved leaks
+  const baseStudioVars = {
+    studioCalendarBrief: 'Standalone brief',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'LinkedIn',
+      formatCategory: 'social_post',
+      contentLength: 'medium',
+      toneOfVoice: 'Direct executive',
+    }),
+  };
+
+  const genCompiled = compilePromptTemplate(
+    resolveExecutablePrompt('content_studio_generate_asset'),
+    verified,
+    baseStudioVars,
+  );
+  const refineCompiled = compilePromptTemplate(
+    resolveExecutablePrompt('content_studio_refine_asset'),
+    verified,
+    {
+      ...baseStudioVars,
+      refinementAction: 'improve_clarity',
+      existingDraft: JSON.stringify({
+        title: 'Existing Post',
+        hook: 'Opening hook',
+        mainCopy: 'Body copy.',
+        cta: 'Reply YES.',
+      }),
+    },
+  );
+
+  for (const compiled of [genCompiled, refineCompiled]) {
+    assert.ok(compiled.combinedPromptText.length <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET);
+    assert.ok(compiled.combinedPromptText.length < ENGINE_MAX_PROMPT_LENGTH);
+    assert.ok(JSON.stringify(compiled.contextPayload).length < ENGINE_MAX_CONTEXT_LENGTH);
+
+    assert.match(compiled.combinedPromptText, /Clarity First/);
+    assert.match(compiled.combinedPromptText, /Evidence Over Hype/);
+    assert.match(compiled.combinedPromptText, /Strategy Before Volume/);
+    assert.match(compiled.combinedPromptText, /Calm authority/);
+    assert.match(compiled.combinedPromptText, /Never use empty hype adjectives/);
+    assert.match(compiled.combinedPromptText, /disciplined strategy-first publishing/);
+    assert.match(compiled.combinedPromptText, /category authority/);
+    assert.equal(compiled.combinedPromptText.includes('UNAPPROVED_VISION_DRAFT_DO_NOT_LEAK'), false);
+  }
+});
+
+test('DEF-05: governance guardrail mapping includes approved governance standards and excludes unapproved standards in Studio context', () => {
+  const brand = makeBrand();
+  const now = '2026-11-28T00:00:00.000Z';
+
+  const contentStrategyModule = makeStrategyModule({
+    id: 'mod-cs-def05',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'contentStrategy',
+    status: 'completed',
+    updatedAt: now,
+    content: {
+      governance: [
+        {
+          id: 'g-1',
+          title: 'Strict Brand Voice Compliance',
+          category: 'voice_and_messaging',
+          brandVoiceCompliance: 'Direct, confident, and peer-level',
+          approved: true,
+        },
+        {
+          id: 'g-2',
+          title: 'UNAPPROVED_GOVERNANCE_STANDARD',
+          category: 'quality_standard',
+          brandVoiceCompliance: 'Unapproved rule',
+          approved: false,
+        },
+      ],
+    },
+  });
+
+  const verified = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: [contentStrategyModule],
+  });
+
+  const baseVars = {
+    studioCalendarBrief: 'Standalone brief',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'LinkedIn',
+      formatCategory: 'social_post',
+      contentLength: 'medium',
+      toneOfVoice: 'Direct executive',
+    }),
+  };
+
+  const compiled = compilePromptTemplate(
+    resolveExecutablePrompt('content_studio_generate_asset'),
+    verified,
+    baseVars,
+  );
+
+  assert.match(compiled.combinedPromptText, /Strict Brand Voice Compliance/);
+  assert.match(compiled.combinedPromptText, /Direct, confident, and peer-level/);
+  assert.equal(compiled.combinedPromptText.includes('UNAPPROVED_GOVERNANCE_STANDARD'), false);
+});
+
+test('DEF-11: projectContentSupplementalMessaging maps voice attributes and guardrails in voice_and_value mode', () => {
+  // Case 1: Standard approvedSummary with nested voiceAndTone { attributes, guardrails }
+  const messagingWithSummary = {
+    approvedSummary: {
+      coreValueProposition: 'Empower modern brand operators with automated rigor.',
+      voiceAndTone: {
+        attributes: ['Authoritative', 'Clarity-first', 'Empathetic'],
+        guardrails: ['Never use generic marketing jargon', 'Avoid hyperbole'],
+      },
+    },
+  };
+  const projected1 = projectContentSupplementalMessaging(messagingWithSummary, 'voice_and_value');
+  assert.equal(projected1.coreValueProposition, 'Empower modern brand operators with automated rigor.');
+  assert.deepEqual(projected1.voiceAttributes, ['Authoritative', 'Clarity-first', 'Empathetic']);
+  assert.deepEqual(projected1.voiceGuardrails, ['Never use generic marketing jargon', 'Avoid hyperbole']);
+
+  // Case 2: Direct voiceAttributes fallback if legacy or flat structure
+  const messagingFlat = {
+    coreValueProposition: 'Simple straightforward value.',
+    voiceAttributes: ['Direct', 'Succinct'],
+  };
+  const projected2 = projectContentSupplementalMessaging(messagingFlat, 'voice_and_value');
+  assert.equal(projected2.coreValueProposition, 'Simple straightforward value.');
+  assert.deepEqual(projected2.voiceAttributes, ['Direct', 'Succinct']);
+
+  // Case 3: Empty / missing voice does not throw and preserves value proposition
+  const messagingEmptyVoice = {
+    approvedSummary: {
+      coreValueProposition: 'Only value prop present.',
+    },
+  };
+  const projected3 = projectContentSupplementalMessaging(messagingEmptyVoice, 'voice_and_value');
+  assert.equal(projected3.coreValueProposition, 'Only value prop present.');
+  assert.equal(projected3.voiceAttributes, undefined);
+  assert.equal(projected3.voiceGuardrails, undefined);
+
+  // Case 4: value_only mode ignores voice
+  const projectedValueOnly = projectContentSupplementalMessaging(messagingWithSummary, 'value_only');
+  assert.equal(projectedValueOnly.coreValueProposition, 'Empower modern brand operators with automated rigor.');
+  assert.equal(projectedValueOnly.voiceAttributes, undefined);
+  assert.equal(projectedValueOnly.voiceAndTone, undefined);
+});
+
+test('Phase 4A: backward navigation & regeneration excludes downstream and unrecognized modules across all 17 active prompts', () => {
+  const { brand, modules } = buildMarketingBudgetFixture('heavy');
+  const now = '2026-11-29T00:00:00.000Z';
+
+  const [foundationMod, messagingMod, baseCiMod, baseMsMod] = modules;
+
+  // Add distinctive downstream sentinels to Customer Intelligence, Marketing Strategy, and Content Strategy
+  const ciModWithSentinel = makeStrategyModule({
+    ...baseCiMod,
+    content: {
+      ...(baseCiMod.content as Record<string, unknown>),
+      personas: [
+        ...(((baseCiMod.content as Record<string, unknown>).personas as unknown[]) ?? []),
+        {
+          id: 'p-sentinel',
+          name: 'DOWNSTREAM_CI_PERSONA_SENTINEL',
+          roleOrSegment: 'Sentinel Segment',
+          summary: 'Sentinel summary for backward leakage verification.',
+          goals: ['Sentinel goal'],
+          painPoints: ['Sentinel pain'],
+          approved: true,
+        },
+      ],
+      interests: [
+        ...(((baseCiMod.content as Record<string, unknown>).interests as unknown[]) ?? []),
+        {
+          id: 'int-sentinel',
+          topic: 'DOWNSTREAM_CI_INTEREST_SENTINEL',
+          problemsToSolve: ['Sentinel interest problem'],
+          approved: true,
+        },
+      ],
+    },
+  });
+
+  const msModWithSentinel = makeStrategyModule({
+    ...baseMsMod,
+    status: 'completed',
+    content: {
+      ...(baseMsMod.content as Record<string, unknown>),
+      goals: [
+        ...(((baseMsMod.content as Record<string, unknown>).goals as unknown[]) ?? []),
+        {
+          id: 'g-sentinel',
+          title: 'DOWNSTREAM_MS_GOAL_SENTINEL',
+          description: 'Detailed marketing sentinel description '.repeat(12),
+          approved: true,
+        },
+      ],
+      objectives: [
+        ...(((baseMsMod.content as Record<string, unknown>).objectives as unknown[]) ?? []),
+        {
+          id: 'o-sentinel',
+          title: 'DOWNSTREAM_MS_OBJECTIVE_SENTINEL',
+          priority: 'high',
+          approved: true,
+        },
+      ],
+      kpis: [
+        {
+          id: 'kpi-sentinel-1',
+          kpiName: 'Qualified Diagnostic Consultations',
+          whatItMeasures: 'Monthly booked founder consultations',
+          relatedObjectiveTitle: 'High Priority Objective 1: Establish Proof-Driven Authority',
+          measurementMethod: 'UTM CRM attribution',
+          reportingFrequency: 'Monthly',
+          classification: 'leading',
+          approved: true,
+        },
+      ],
+      roadmapItems: [
+        {
+          id: 'rm-sentinel-1',
+          phase: 'Phase 1',
+          activity: 'Establish UTM attribution and baseline publishing cadence',
+          priority: 'high',
+          suggestedTimeframe: 'Weeks 1-4',
+          approved: true,
+        },
+      ],
+    },
+  });
+
+  const csModLarge = makeStrategyModule({
+    id: 'mod-cs-phase4a-heavy',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'contentStrategy',
+    status: 'completed',
+    updatedAt: now,
+    content: {
+      brandId: brand.id,
+      completedAt: now,
+      approvedSummary: {
+        objectives: Array.from({ length: 6 }, (_, i) => ({
+          id: `cobj-${i + 1}`,
+          title: `DOWNSTREAM_CS_OBJECTIVE_SENTINEL_${i + 1}`,
+          description: 'Large content strategy objective payload '.repeat(18),
+          approved: true,
+        })),
+        pillars: Array.from({ length: 8 }, (_, i) => ({
+          id: `cpil-${i + 1}`,
+          name: `Content Pillar ${i + 1}`,
+          strategicPurpose: 'Large content strategy pillar purpose '.repeat(18),
+          approved: true,
+        })),
+        themes: Array.from({ length: 12 }, (_, i) => ({
+          id: `cth-${i + 1}`,
+          title: `Content Theme ${i + 1}`,
+          communicationAngle: 'Large communication angle '.repeat(16),
+          approved: true,
+        })),
+        formats: Array.from({ length: 8 }, (_, i) => ({
+          id: `cf-${i + 1}`,
+          formatName: `Format ${i + 1}`,
+          purpose: 'Detailed format specs '.repeat(14),
+          approved: true,
+        })),
+        distribution: Array.from({ length: 6 }, (_, i) => ({
+          id: `cd-${i + 1}`,
+          platformName: `Channel ${i + 1}`,
+          contentMix: ['Deep teardowns', 'Executive briefs'],
+          approved: true,
+        })),
+        governance: [
+          {
+            id: 'cgov-1',
+            title: 'Editorial Evidence Standard',
+            brandVoiceCompliance: 'Direct, analytical, evidence-backed.',
+            approved: true,
+          },
+        ],
+      },
+    },
+  });
+
+  const unknownModuleSpoof = {
+    id: 'mod-unknown-phase4a',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'futureUnknownModule' as unknown as BrandStrategyModule['moduleKey'],
+    status: 'completed' as const,
+    promptId: null,
+    promptVersion: null,
+    model: null,
+    generatedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    content: {
+      secretBlob: 'UNKNOWN_MODULE_SENTINEL '.repeat(400),
+    },
+  };
+
+  // Foreign-brand unknown module must still fail brand isolation before moduleKey filtering
+  assert.throws(
+    () =>
+      buildVerifiedBrandContext({
+        expectedBrandId: brand.id,
+        expectedOwnerUserId: brand.userId,
+        brand,
+        strategyModules: [
+          {
+            ...unknownModuleSpoof,
+            brandId: 'other-brand-xyz',
+          },
+        ],
+      }),
+    BrandContextIsolationError,
+  );
+
+  assert.deepEqual(CANONICAL_STRATEGY_MODULE_ORDER, [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ]);
+  assert.equal(getAllowedUpstreamModulesForPrompt('nonexistent_prompt_id').size, 0);
+  assert.ok(Object.keys(PROMPT_UPSTREAM_MODULE_DEPENDENCIES).length >= 17);
+
+  const allModulesWithUnknown = [
+    csModLarge,
+    unknownModuleSpoof,
+    msModWithSentinel,
+    ciModWithSentinel,
+    messagingMod,
+    foundationMod,
+  ];
+
+  const verifiedWithAll = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: allModulesWithUnknown,
+  });
+
+  // Unknown module key is rejected at context sanitization
+  assert.equal(
+    JSON.stringify(verifiedWithAll).includes('UNKNOWN_MODULE_SENTINEL'),
+    false,
+  );
+
+  const fullExtraVars = {
+    calendarBatchPlan: {
+      batchLabel: 'Week 2',
+      startDate: '2026-12-08',
+      endDate: '2026-12-14',
+      targetItemCount: 4,
+      selectedPlatforms: ['LinkedIn'],
+    },
+    studioCalendarBrief: 'Standalone brief for LinkedIn carousel',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'LinkedIn',
+      formatCategory: 'social_post',
+      contentLength: 'medium',
+      toneOfVoice: 'Direct executive',
+    }),
+    refinementAction: 'improve_clarity',
+    existingDraft: JSON.stringify({
+      title: 'Existing Post',
+      hook: 'Opening hook',
+      mainCopy: 'Body copy.',
+      cta: 'Reply YES.',
+    }),
+  };
+
+  // Check every single active prompt with ALL downstream + unknown modules present
+  const activePrompts = listPrompts({ status: 'active' });
+  assert.equal(activePrompts.length, 17);
+
+  const upstreamOnlyMap: Record<string, BrandStrategyModule[]> = {
+    brand_foundation_synthesis: [],
+    brand_messaging_framework: [foundationMod],
+    customer_personas_synthesis: [foundationMod, messagingMod],
+    customer_audience_interests: [foundationMod, messagingMod, ciModWithSentinel],
+    marketing_strategy_goals_objectives: [foundationMod, messagingMod, ciModWithSentinel, msModWithSentinel],
+    marketing_strategy_channels_tactics: [foundationMod, messagingMod, ciModWithSentinel, msModWithSentinel],
+    marketing_strategy_kpis: [foundationMod, messagingMod, ciModWithSentinel, msModWithSentinel],
+    marketing_strategy_roadmap: [foundationMod, messagingMod, ciModWithSentinel, msModWithSentinel],
+  };
+
+  for (const def of activePrompts) {
+    const compiledFromAll = compilePromptTemplate(def, verifiedWithAll, fullExtraVars);
+    const contextJsonAll = JSON.stringify(compiledFromAll.contextPayload);
+
+    assert.ok(
+      compiledFromAll.combinedPromptText.length < ENGINE_MAX_PROMPT_LENGTH,
+      `${def.promptId} must stay < ${ENGINE_MAX_PROMPT_LENGTH} with full DB modules (got ${compiledFromAll.combinedPromptText.length})`,
+    );
+    assert.ok(
+      contextJsonAll.length < ENGINE_MAX_CONTEXT_LENGTH,
+      `${def.promptId} context must stay < ${ENGINE_MAX_CONTEXT_LENGTH} with full DB modules (got ${contextJsonAll.length})`,
+    );
+    assert.equal(
+      compiledFromAll.combinedPromptText.includes('UNKNOWN_MODULE_SENTINEL'),
+      false,
+    );
+    assert.equal(contextJsonAll.includes('UNKNOWN_MODULE_SENTINEL'), false);
+
+    if (def.promptId in upstreamOnlyMap) {
+      const verifiedUpstreamOnly = buildVerifiedBrandContext({
+        expectedBrandId: brand.id,
+        expectedOwnerUserId: brand.userId,
+        brand,
+        strategyModules: upstreamOnlyMap[def.promptId],
+      });
+      const compiledUpstreamOnly = compilePromptTemplate(
+        def,
+        verifiedUpstreamOnly,
+        fullExtraVars,
+      );
+
+      // Backward regeneration produces IDENTICAL prompt & contextPayload as sequential run
+      assert.equal(
+        compiledFromAll.combinedPromptText,
+        compiledUpstreamOnly.combinedPromptText,
+        `${def.promptId} prompt must be identical whether downstream modules exist or not`,
+      );
+      assert.deepEqual(
+        compiledFromAll.contextPayload,
+        compiledUpstreamOnly.contextPayload,
+        `${def.promptId} contextPayload must exclude downstream modules during backward regeneration`,
+      );
+      assert.equal(
+        contextJsonAll.includes('DOWNSTREAM_CS_OBJECTIVE_SENTINEL'),
+        false,
+        `${def.promptId} must never leak contentStrategy`,
+      );
+    }
+  }
+
+  // Explicitly verify earlier stages exclude their downstream sentinels
+  const bfCtx = JSON.stringify(
+    compilePromptTemplate(
+      resolveExecutablePrompt('brand_foundation_synthesis'),
+      verifiedWithAll,
+      fullExtraVars,
+    ).contextPayload,
+  );
+  assert.equal(bfCtx.includes('supplementalApprovedModules'), false);
+
+  const bmCtx = JSON.stringify(
+    compilePromptTemplate(
+      resolveExecutablePrompt('brand_messaging_framework'),
+      verifiedWithAll,
+      fullExtraVars,
+    ).contextPayload,
+  );
+  assert.equal(bmCtx.includes('DOWNSTREAM_CI_PERSONA_SENTINEL'), false);
+  assert.equal(bmCtx.includes('DOWNSTREAM_MS_GOAL_SENTINEL'), false);
+  assert.equal(bmCtx.includes('DOWNSTREAM_CS_OBJECTIVE_SENTINEL'), false);
+
+  const cpCtx = JSON.stringify(
+    compilePromptTemplate(
+      resolveExecutablePrompt('customer_personas_synthesis'),
+      verifiedWithAll,
+      fullExtraVars,
+    ).contextPayload,
+  );
+  assert.equal(cpCtx.includes('DOWNSTREAM_CI_PERSONA_SENTINEL'), false);
+  assert.equal(cpCtx.includes('DOWNSTREAM_MS_GOAL_SENTINEL'), false);
+  assert.equal(cpCtx.includes('DOWNSTREAM_CS_OBJECTIVE_SENTINEL'), false);
+
+  const ciCtx = JSON.stringify(
+    compilePromptTemplate(
+      resolveExecutablePrompt('customer_audience_interests'),
+      verifiedWithAll,
+      fullExtraVars,
+    ).contextPayload,
+  );
+  assert.equal(ciCtx.includes('DOWNSTREAM_CI_INTEREST_SENTINEL'), false);
+  assert.equal(ciCtx.includes('DOWNSTREAM_MS_GOAL_SENTINEL'), false);
+  assert.equal(ciCtx.includes('DOWNSTREAM_CS_OBJECTIVE_SENTINEL'), false);
+});
+
+test('Phase 4A: customer_audience_interests deterministic compactor handles 6, 8, and 10 verbose personas within budget and preserves all identities', async () => {
+  const { brand, modules } = buildMarketingBudgetFixture('heavy');
+  const [foundationMod, messagingMod] = modules;
+  const now = '2026-11-29T00:00:00.000Z';
+
+  const verboseFoundation = makeStrategyModule({
+    ...foundationMod,
+    content: {
+      brandId: brand.id,
+      completedAt: now,
+      approvedSummary: {
+        purposeStatement: 'Eliminate strategic fragmentation across growing B2B consultancies and SaaS leadership teams. '.repeat(6),
+        missionStatement: 'Install repeatable, evidence-driven brand positioning and demand operations systems without agency bloat. '.repeat(6),
+        visionStatement: 'A market where founder-led B2B firms compete on strategic clarity rather than volume noise. '.repeat(6),
+        positioningStatement: 'For B2B founders hitting a referral ceiling, we turn domain expertise into compounding inbound authority.',
+        differentiationAttributes: [
+          'Strategy-before-content operating system',
+          'Founder-feasible execution cadence',
+          'Evidence-backed messaging without fabricated ROI',
+          'Integrated pipeline diagnostics',
+        ],
+        coreValues: [
+          { name: 'Clarity', behaviors: 'Strip jargon from every positioning artifact', whyItMatters: 'Accelerates executive trust' },
+          { name: 'Rigor', behaviors: 'Require proof points behind every claim', whyItMatters: 'Protects credibility' },
+        ],
+      },
+    },
+  });
+
+  const verboseMessaging = makeStrategyModule({
+    ...messagingMod,
+    content: {
+      brandId: brand.id,
+      completedAt: now,
+      approvedSummary: {
+        coreValueProposition: 'Replace ad-hoc founder posts with a unified positioning and demand engine built for B2B buyers. '.repeat(3),
+        brandPromise: 'Every campaign traces directly to verified buyer objections and measurable pipeline outcomes.',
+        messagingPillars: Array.from({ length: 4 }, (_, i) => ({
+          id: `pil-${i + 1}`,
+          title: `Messaging Pillar ${i + 1}: Strategic Authority`,
+          summary: `Demonstrate tangible diagnostic frameworks that help B2B buyers evaluate fit before sales outreach ${i + 1}.`,
+        })),
+        voiceAndTone: {
+          attributes: ['Sharp', 'Consultative', 'Direct', 'Analytical'],
+          guardrails: ['Never invent client metrics', 'Avoid hollow agency superlatives'],
+        },
+        audienceAngles: [
+          { id: 'ang-1', audience: 'Managing Partners', message: 'Stabilize inbound pipeline beyond referrals.' },
+          { id: 'ang-2', audience: 'VP Marketing', message: 'Align executive narrative with sales conversations.' },
+        ],
+      },
+    },
+  });
+
+  const makeVerbosePersonas = (count: number) =>
+    Array.from({ length: count }, (_, idx) => {
+      const i = idx + 1;
+      return {
+        id: `verbose-persona-${i}`,
+        name: `Verbose Buyer Persona ${i}`,
+        roleOrSegment: `Senior Decision Maker Segment ${i} in Enterprise Ops`,
+        summary: `Experienced B2B leader managing multi-region delivery teams, evaluating advisory partners carefully while guarding scarce executive bandwidth in segment ${i}. `.repeat(2),
+        goals: [
+          `Build a predictable inbound discovery pipeline for business unit ${i}`,
+          `Clarify category differentiation against commoditized agency pitches ${i}`,
+          `Shorten executive consensus cycles during vendor review ${i}`,
+        ],
+        painPoints: [
+          `Over-reliance on unpredictable word-of-mouth referrals across quarter ${i}`,
+          `Generic thought-leadership content failing to convert senior evaluators ${i}`,
+          `Scattered messaging across founder LinkedIn, website, and sales decks ${i}`,
+        ],
+        motivations: [
+          `Commanding premium pricing with clear proof of expertise ${i}`,
+          `Eliminating wasted founder hours on unfocused marketing drafts ${i}`,
+        ],
+        purchasingTriggers: [
+          `Missed quarterly inbound pipeline target in track ${i}`,
+          `Launching a flagship high-ticket advisory offer ${i}`,
+        ],
+        decisionFactors: [
+          `Demonstrated strategic depth in published diagnostic teardowns ${i}`,
+          `Minimal weekly executive time required after kickoff ${i}`,
+        ],
+        objections: [
+          `Skeptical of cookie-cutter agency retainers lacking domain nuance ${i}`,
+          `Concerned implementation will stall during peak client delivery ${i}`,
+        ],
+        informationSources: [
+          `LinkedIn operator breakdowns ${i}`,
+          `Private peer executive roundtables ${i}`,
+        ],
+        communicationPreferences: [
+          `Concise written strategic memos ${i}`,
+          `Before-and-after positioning teardowns ${i}`,
+        ],
+        demographicsRelevant: true,
+        demographics: {
+          ageRange: '34-54',
+          location: 'Austin, London & Remote EMEA',
+          occupationOrRole: `Managing Partner / COO Track ${i}`,
+          incomeOrBudget: '$40k-$180k annual advisory budget',
+        },
+        aiHypothesisNote: 'INTERNAL_HYPOTHESIS_MUST_NEVER_LEAK',
+        approved: true,
+        approvedAt: now,
+      };
+    });
+
+  const defInterests = resolveExecutablePrompt('customer_audience_interests');
+
+  for (const personaCount of [6, 8, 10]) {
+    const approvedPersonas = makeVerbosePersonas(personaCount);
+    const ciMod = makeStrategyModule({
+      id: `mod-ci-stress-${personaCount}`,
+      brandId: brand.id,
+      userId: brand.userId,
+      moduleKey: 'customerIntelligence',
+      status: 'completed',
+      content: {
+        brandId: brand.id,
+        completedAt: now,
+        personas: [
+          ...approvedPersonas,
+          {
+            id: 'unapproved-draft-persona',
+            name: 'UNAPPROVED_DRAFT_PERSONA_SENTINEL',
+            roleOrSegment: 'Draft',
+            summary: 'Must not leak.',
+            approved: false,
+          },
+        ],
+        aiSuggestedPersonas: [
+          {
+            id: 'pending-persona',
+            name: 'PENDING_AI_PERSONA_SENTINEL',
+            suggestionStatus: 'pending_review',
+          },
+        ],
+      },
+    });
+
+    const verified = buildVerifiedBrandContext({
+      expectedBrandId: brand.id,
+      expectedOwnerUserId: brand.userId,
+      brand,
+      strategyModules: [verboseFoundation, verboseMessaging, ciMod],
+    });
+
+    const extraVariables = {
+      additionalNotes: `Founder prefers analytical proof. | Existing approved personas: ${approvedPersonas.map((p) => `${p.name} (${p.roleOrSegment})`).join('; ')}`,
+    };
+
+    const compiled = compilePromptTemplate(defInterests, verified, extraVariables);
+    const compiledAgain = compilePromptTemplate(defInterests, verified, extraVariables);
+
+    // Deterministic output for identical inputs
+    assert.equal(compiled.combinedPromptText, compiledAgain.combinedPromptText);
+
+    // Strict hard limit & target budget enforcement
+    assert.ok(
+      compiled.combinedPromptText.length < ENGINE_MAX_PROMPT_LENGTH,
+      `${personaCount} personas prompt length ${compiled.combinedPromptText.length} must stay < ${ENGINE_MAX_PROMPT_LENGTH}`,
+    );
+    assert.ok(
+      compiled.combinedPromptText.length <= CUSTOMER_INTELLIGENCE_PROMPT_TARGET_BUDGET + 200,
+      `${personaCount} personas prompt length ${compiled.combinedPromptText.length} must stay within target budget`,
+    );
+    assert.ok(
+      JSON.stringify(compiled.contextPayload).length < ENGINE_MAX_CONTEXT_LENGTH,
+    );
+
+    // Every single approved persona identity is preserved (none silently dropped)
+    for (let i = 1; i <= personaCount; i++) {
+      assert.equal(
+        compiled.combinedPromptText.includes(`Verbose Buyer Persona ${i}`),
+        true,
+        `Missing approved persona #${i} in ${personaCount}-persona compacted prompt`,
+      );
+    }
+
+    // Zero leakage of unapproved drafts / pending AI suggestions / hypothesis notes
+    assert.equal(
+      compiled.combinedPromptText.includes('UNAPPROVED_DRAFT_PERSONA_SENTINEL'),
+      false,
+    );
+    assert.equal(
+      compiled.combinedPromptText.includes('PENDING_AI_PERSONA_SENTINEL'),
+      false,
+    );
+    assert.equal(
+      compiled.combinedPromptText.includes('INTERNAL_HYPOTHESIS_MUST_NEVER_LEAK'),
+      false,
+    );
+
+    // Optimized JSON variables remain valid parseable JSON
+    const baseVars = buildPromptVariableMap(verified, extraVariables);
+    const validation = validateRequiredVariables(defInterests, baseVars);
+    assert.equal(validation.valid, true);
+    const optimizedVars = optimizeCustomerIntelligencePromptVariables(
+      defInterests,
+      verified,
+      compiled.compiledSystemInstructions,
+      validation.resolvedVariables,
+    );
+    for (const jsonKey of [
+      'approvedBrandFoundation',
+      'approvedBrandMessaging',
+      'approvedCustomerPersonas',
+    ]) {
+      assert.doesNotThrow(
+        () => JSON.parse(optimizedVars[jsonKey]),
+        `${jsonKey} (${personaCount} personas) must remain valid JSON`,
+      );
+    }
+  }
+
+  // Verify unit helper preserves exact count of approved personas across all tiers
+  const tenCompacted = compactPersonasForAudienceInterests(
+    makeVerbosePersonas(10),
+    'ultra_a',
+  );
+  assert.equal(tenCompacted.length, 10);
+
+  // Verify customer_personas_synthesis & brand_messaging_framework stay within budget on verbose Foundation/Messaging
+  const verifiedHeavyUpstream = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: [verboseFoundation, verboseMessaging],
+  });
+  for (const promptId of ['brand_messaging_framework', 'customer_personas_synthesis'] as const) {
+    const compiled = compilePromptTemplate(
+      resolveExecutablePrompt(promptId),
+      verifiedHeavyUpstream,
+    );
+    assert.ok(compiled.combinedPromptText.length <= CUSTOMER_INTELLIGENCE_PROMPT_TARGET_BUDGET);
+    assert.ok(compiled.combinedPromptText.length < ENGINE_MAX_PROMPT_LENGTH);
+  }
+
+  // End-to-end executePrompt with 6 verbose personas succeeds cleanly
+  const ciMod6 = makeStrategyModule({
+    id: 'mod-ci-exec-6',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'customerIntelligence',
+    status: 'completed',
+    content: { brandId: brand.id, personas: makeVerbosePersonas(6) },
+  });
+  const exec6 = await executePrompt({
+    promptId: 'customer_audience_interests',
+    brandId: brand.id,
+    brand,
+    expectedOwnerUserId: brand.userId,
+    strategyModules: [verboseFoundation, verboseMessaging, ciMod6],
+    executeAi: async (req) => {
+      assert.ok(req.prompt.length <= CUSTOMER_INTELLIGENCE_PROMPT_TARGET_BUDGET);
+      assert.ok(req.prompt.length < ENGINE_MAX_PROMPT_LENGTH);
+      return {
+        text: JSON.stringify({
+          suppliedFactsUsed: ['Verbose Buyer Persona 1', 'Verbose Buyer Persona 6'],
+          missingContextNotes: [],
+          researchCaveat: 'AI hypotheses require review.',
+          aiSuggestions: { priorityThemesSummary: 'Focus on positioning authority.' },
+          interests: [
+            { topic: 'Category Positioning Diagnostics', linkedPersonaNames: ['Verbose Buyer Persona 1'] },
+            { topic: 'Pipeline Predictability Systems', linkedPersonaNames: ['Verbose Buyer Persona 6'] },
+          ],
+        }),
+        model: 'gemini-4-hydrogen',
+        generatedAt: now,
+      };
+    },
+  });
+  assert.equal(exec6.status, 'success');
+
+  // Pathological impossible input (>12,000 even after ultra_d) throws controlled PromptCompilationError
+  const ciModImpossible = makeStrategyModule({
+    id: 'mod-ci-impossible',
+    brandId: brand.id,
+    userId: brand.userId,
+    moduleKey: 'customerIntelligence',
+    status: 'completed',
+    content: { brandId: brand.id, personas: makeVerbosePersonas(95) },
+  });
+  const verifiedImpossible = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules: [verboseFoundation, verboseMessaging, ciModImpossible],
+  });
+  assert.throws(
+    () => compilePromptTemplate(defInterests, verifiedImpossible),
+    PromptCompilationError,
+  );
+});
+
 
 
 

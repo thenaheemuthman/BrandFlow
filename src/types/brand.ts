@@ -341,6 +341,7 @@ export interface CreateContentCalendarItemInput {
 }
 
 export interface UpdateContentCalendarItemInput {
+  calendarId?: string;
   scheduledDate?: string;
   suggestedTime?: string;
   platform?: string;
@@ -597,5 +598,55 @@ export interface CreateContentAssetVersionInput {
   model?: string | null;
   generatedAt?: string | null;
 }
+
+// ============================================================================
+// APPLICATION-WIDE VOICE INPUT SYSTEM TYPES
+// ============================================================================
+
+export type AllowedGeminiAudioModel = 'gemini-3.5-transcribe';
+
+export type VoiceInsertionMode = 'add' | 'replace' | 'cursor';
+
+export type VoiceCaptureStatus =
+  | 'idle'
+  | 'requesting_permission'
+  | 'recording'
+  | 'processing'
+  | 'review'
+  | 'error'
+  | 'completed';
+
+export interface VoiceFieldContext {
+  fieldLabel?: string;
+  moduleName?: string;
+  brandName?: string;
+  brandIndustry?: string;
+}
+
+export interface VoiceTranscribeRequest {
+  audioBase64: string;
+  mimeType: string;
+  durationSeconds: number;
+  fieldContext?: VoiceFieldContext;
+}
+
+export interface VoicePromptMetrics {
+  rawTranscriptionChars: number;
+  refinementPromptChars: number;
+  refinementPromptLimit: number;
+}
+
+export interface VoiceTranscribeResponse {
+  status: 'success';
+  requestId: string;
+  rawTranscription: string;
+  refinedTranscription: string;
+  transcriptionModel: AllowedGeminiAudioModel | AllowedGeminiModel;
+  refinementModel: AllowedGeminiModel;
+  durationSeconds: number;
+  generatedAt: string;
+  promptMetrics: VoicePromptMetrics;
+}
+
 
 

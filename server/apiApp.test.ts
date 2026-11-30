@@ -6,7 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApiApp, type CreateApiAppOptions } from './apiApp.ts';
-import { LocalJsonStorageRepository } from './storage.ts';
+import {
+  BrandAccessError,
+  CalendarValidationError,
+  ContentAssetValidationError,
+  LocalJsonStorageRepository,
+  ModuleValidationError,
+} from './storage.ts';
 import {
   DEFAULT_GEMINI_MODEL,
   GeminiProviderError,
@@ -2516,3 +2522,754 @@ test('Phase 2B Content Studio API routes enforce owner auth, UUID validation, an
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('Phase 4B Content Calendar API routes enforce DEF-09 partial date validation, DEF-07 item date-window bounds, cross-calendar move checks, batch index/idempotency rules, and SQL error sanitization', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brandflow-phase4b-cal-api-'));
+  try {
+    const ownerRepo = new LocalJsonStorageRepository(OWNER_ID, 'owner@example.com', tempDir);
+    const brand = await ownerRepo.createBrand({
+      brandName: 'Phase 4B Brand',
+      businessDescription: 'Strategic B2B brand advisory for Phase 4B API validation.',
+      industry: 'Consulting',
+      productsOrServices: 'Brand Architecture',
+      targetMarket: 'B2B Founders',
+      primaryLocation: 'New York, NY',
+    });
+
+    await withTestServer(
+      async (baseUrl) => {
+        const ownerHeaders = {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer owner-token',
+        };
+
+        // 1. Create primary calendar [2026-12-01, 2026-12-30] and secondary leap-year calendar [2024-02-20, 2024-03-05]
+        const createPrimaryRes = await fetch(`${baseUrl}/api/brands/${brand.id}/calendars`, {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            name: 'December 2026 Primary Calendar',
+            startDate: '2026-12-01',
+            endDate: '2026-12-30',
+            durationDays: 30,
+          }),
+        });
+        assert.equal(createPrimaryRes.status, 201);
+        const primaryCal = ((await createPrimaryRes.json()) as { calendar: { id: string } }).calendar;
+
+        const createLeapRes = await fetch(`${baseUrl}/api/brands/${brand.id}/calendars`, {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            name: 'Leap Year Feb 2024 Calendar',
+            startDate: '2024-02-20',
+            endDate: '2024-03-05',
+            durationDays: 15,
+          }),
+        });
+        assert.equal(createLeapRes.status, 201);
+        const leapCal = ((await createLeapRes.json()) as { calendar: { id: string } }).calendar;
+
+        // 2. DEF-07: Single item boundary & invalid date checks
+        const boundaryStartRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              scheduledDate: '2026-12-01',
+              platform: 'LinkedIn',
+              title: 'Start Boundary Item',
+              contentPillar: 'Positioning',
+              contentFormat: 'Post',
+              coreMessage: 'Inclusive start boundary.',
+              source: 'manual',
+            }),
+          },
+        );
+        assert.equal(boundaryStartRes.status, 201);
+        const startItem = ((await boundaryStartRes.json()) as { item: { id: string } }).item;
+
+        const boundaryEndRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              scheduledDate: '2026-12-30',
+              platform: 'LinkedIn',
+              title: 'End Boundary Item',
+              contentPillar: 'Positioning',
+              contentFormat: 'Post',
+              coreMessage: 'Inclusive end boundary.',
+              source: 'manual',
+            }),
+          },
+        );
+        assert.equal(boundaryEndRes.status, 201);
+
+        const outBeforeRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              scheduledDate: '2026-11-30',
+              platform: 'LinkedIn',
+              title: 'Too Early Item',
+              contentPillar: 'Positioning',
+              contentFormat: 'Post',
+              coreMessage: 'Before window.',
+              source: 'manual',
+            }),
+          },
+        );
+        assert.equal(outBeforeRes.status, 400);
+
+        const outAfterRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              scheduledDate: '2026-12-31',
+              platform: 'LinkedIn',
+              title: 'Too Late Item',
+              contentPillar: 'Positioning',
+              contentFormat: 'Post',
+              coreMessage: 'After window.',
+              source: 'manual',
+            }),
+          },
+        );
+        assert.equal(outAfterRes.status, 400);
+
+        // Leap-year 2024-02-29 accepted on leap calendar; 2025-02-29 rejected on any calendar
+        const validLeapItemRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${leapCal.id}/items`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              scheduledDate: '2024-02-29',
+              platform: 'LinkedIn',
+              title: 'Leap Day Dispatch',
+              contentPillar: 'Positioning',
+              contentFormat: 'Post',
+              coreMessage: 'Valid leap day.',
+              source: 'manual',
+            }),
+          },
+        );
+        assert.equal(validLeapItemRes.status, 201);
+
+        const invalidNonLeapRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${leapCal.id}/items`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              scheduledDate: '2025-02-29',
+              platform: 'LinkedIn',
+              title: 'Invalid Non-Leap Day',
+              contentPillar: 'Positioning',
+              contentFormat: 'Post',
+              coreMessage: 'Invalid calendar date.',
+              source: 'manual',
+            }),
+          },
+        );
+        assert.equal(invalidNonLeapRes.status, 400);
+
+        // 3. Batch validation & retry idempotency (operationId + Idempotency-Key)
+        for (const badReplaceBatchIndex of [-1, 1.5, '0']) {
+          const badBatchIdxRes = await fetch(
+            `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/batch`,
+            {
+              method: 'POST',
+              headers: ownerHeaders,
+              body: JSON.stringify({
+                replaceBatchIndex: badReplaceBatchIndex,
+                items: [
+                  {
+                    scheduledDate: '2026-12-10',
+                    platform: 'LinkedIn',
+                    title: 'Bad Batch Index',
+                    contentPillar: 'Positioning',
+                    contentFormat: 'Post',
+                    coreMessage: 'Should reject invalid replaceBatchIndex.',
+                  },
+                ],
+              }),
+            },
+          );
+          assert.equal(badBatchIdxRes.status, 400);
+        }
+
+        const emptyOpRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/batch`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              operationId: '   ',
+              items: [
+                {
+                  scheduledDate: '2026-12-10',
+                  platform: 'LinkedIn',
+                  title: 'Empty Op Id',
+                  contentPillar: 'Positioning',
+                  contentFormat: 'Post',
+                  coreMessage: 'Should reject blank operationId.',
+                },
+              ],
+            }),
+          },
+        );
+        assert.equal(emptyOpRes.status, 400);
+
+        const mismatchedBatchItemRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/batch`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              replaceBatchIndex: 0,
+              items: [
+                {
+                  scheduledDate: '2026-12-10',
+                  platform: 'LinkedIn',
+                  title: 'Mismatched Batch Index',
+                  contentPillar: 'Positioning',
+                  contentFormat: 'Post',
+                  coreMessage: 'Item batchIndex 1 conflicts with replaceBatchIndex 0.',
+                  batchIndex: 1,
+                },
+              ],
+            }),
+          },
+        );
+        assert.equal(mismatchedBatchItemRes.status, 400);
+
+        const batchOutOfWindowRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/batch`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              replaceBatchIndex: 0,
+              items: [
+                {
+                  scheduledDate: '2027-01-01',
+                  platform: 'LinkedIn',
+                  title: 'Out of Window Batch Item',
+                  contentPillar: 'Positioning',
+                  contentFormat: 'Post',
+                  coreMessage: 'Should reject out-of-window date.',
+                  batchIndex: 0,
+                },
+              ],
+            }),
+          },
+        );
+        assert.equal(batchOutOfWindowRes.status, 400);
+
+        const idempotentPayload = {
+          replaceBatchIndex: 1,
+          items: [
+            {
+              scheduledDate: '2026-12-12',
+              platform: 'LinkedIn',
+              title: 'Idempotent Batch Post',
+              contentPillar: 'Authority',
+              contentFormat: 'Carousel',
+              coreMessage: 'Written once on retry.',
+              batchIndex: 1,
+            },
+          ],
+        };
+        const firstOpRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/batch`,
+          {
+            method: 'POST',
+            headers: {
+              ...ownerHeaders,
+              'Idempotency-Key': 'api-op-batch-1',
+            },
+            body: JSON.stringify(idempotentPayload),
+          },
+        );
+        assert.equal(firstOpRes.status, 201);
+        const firstOpItems = ((await firstOpRes.json()) as { items: Array<{ id: string }> }).items;
+        assert.equal(firstOpItems.length, 1);
+
+        const retryOpRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/batch`,
+          {
+            method: 'POST',
+            headers: ownerHeaders,
+            body: JSON.stringify({
+              operationId: 'api-op-batch-1',
+              ...idempotentPayload,
+            }),
+          },
+        );
+        assert.equal(retryOpRes.status, 201);
+        const retryOpItems = ((await retryOpRes.json()) as { items: Array<{ id: string }> }).items;
+        assert.equal(retryOpItems.length, 1);
+        assert.equal(retryOpItems[0].id, firstOpItems[0].id);
+
+        // 4. DEF-09: Partial calendar date-update validation
+        const partialStartPastEndRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ startDate: '2027-01-05' }),
+          },
+        );
+        assert.equal(partialStartPastEndRes.status, 400);
+
+        const partialEndBeforeStartRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ endDate: '2026-11-25' }),
+          },
+        );
+        assert.equal(partialEndBeforeStartRes.status, 400);
+
+        // Shrink startDate past existing item at 2026-12-01 -> 400
+        const shrinkStartPastItemRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ startDate: '2026-12-02' }),
+          },
+        );
+        assert.equal(shrinkStartPastItemRes.status, 400);
+
+        // Shrink endDate past existing item at 2026-12-30 -> 400
+        const shrinkEndPastItemRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ endDate: '2026-12-29' }),
+          },
+        );
+        assert.equal(shrinkEndPastItemRes.status, 400);
+
+        // Expand endDate-only -> 200
+        const expandEndRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ endDate: '2027-01-05' }),
+          },
+        );
+        assert.equal(expandEndRes.status, 200);
+        const expandedCal = (
+          (await expandEndRes.json()) as { calendar: { startDate: string; endDate: string } }
+        ).calendar;
+        assert.equal(expandedCal.startDate, '2026-12-01');
+        assert.equal(expandedCal.endDate, '2027-01-05');
+
+        // 5. PATCH item out-of-window & cross-calendar move validation
+        const patchItemOutRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/${startItem.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ scheduledDate: '2027-01-06' }),
+          },
+        );
+        assert.equal(patchItemOutRes.status, 400);
+
+        const patchItemBadTargetCalRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/${startItem.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ calendarId: 'not-a-uuid' }),
+          },
+        );
+        assert.equal(patchItemBadTargetCalRes.status, 400);
+
+        // Moving startItem (date 2026-12-01) into leapCal ([2024-02-20, 2024-03-05]) without valid target date -> 400
+        const crossCalMoveOutRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/${startItem.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ calendarId: leapCal.id }),
+          },
+        );
+        assert.equal(crossCalMoveOutRes.status, 400);
+
+        // Moving startItem into leapCal with valid target date -> 200
+        const crossCalMoveValidRes = await fetch(
+          `${baseUrl}/api/brands/${brand.id}/calendars/${primaryCal.id}/items/${startItem.id}`,
+          {
+            method: 'PATCH',
+            headers: ownerHeaders,
+            body: JSON.stringify({ calendarId: leapCal.id, scheduledDate: '2024-02-28' }),
+          },
+        );
+        assert.equal(crossCalMoveValidRes.status, 200);
+        const movedItem = (
+          (await crossCalMoveValidRes.json()) as {
+            item: { id: string; calendarId: string; scheduledDate: string };
+          }
+        ).item;
+        assert.equal(movedItem.calendarId, leapCal.id);
+        assert.equal(movedItem.scheduledDate, '2024-02-28');
+      },
+      {
+        storageFactory: (userId, _accessToken, userEmail) =>
+          new LocalJsonStorageRepository(userId, userEmail, tempDir),
+      },
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 4B handleModuleError sanitizes internal SQL/PostgREST error messages on 500 responses', async () => {
+  await withTestServer(
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/brands/${OWNED_BRAND_ID}/calendars`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer owner-token',
+        },
+        body: JSON.stringify({
+          name: 'Error Sanitization Test',
+          startDate: '2026-12-01',
+          endDate: '2026-12-30',
+        }),
+      });
+      assert.equal(res.status, 500);
+      const body = (await res.json()) as { error: string };
+      assert.equal(body.error, 'Failed to create content calendar.');
+      assert.doesNotMatch(body.error, /relation|pg_catalog|violates|postgrest|sql/i);
+    },
+    {
+      storageFactory: () =>
+        ({
+          createContentCalendar: async () => {
+            throw new Error(
+              'Supabase request failed (500): relation "content_calendars" in pg_catalog violates internal constraint',
+            );
+          },
+        }) as unknown as ReturnType<NonNullable<CreateApiAppOptions['storageFactory']>>,
+    },
+  );
+});
+
+test('Phase 6 API error sanitization never leaks SQL, PostgREST, filesystem paths, auth errors, or stack traces on HTTP 500 responses', async () => {
+  const internalLeakMessages = [
+    'PGRST301: JWT expired while querying /auth/v1/user for user_id=abc',
+    'duplicate key value violates unique constraint "brands_pkey" at row 12',
+    'ENOENT: no such file or directory, open "/app/applet/.data/brandflow-db.json"',
+    'permission denied for table workspace_profiles\n    at SupabaseStorageRepository.updateProfile (/app/applet/server/storage.ts:3481:11)',
+    'connect ECONNREFUSED 127.0.0.1:5432 in postgres pool',
+  ];
+
+  const loggedMessages: string[] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedMessages.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    let leakIndex = 0;
+    const nextLeak = () => {
+      const msg = internalLeakMessages[leakIndex % internalLeakMessages.length];
+      leakIndex += 1;
+      const err = new Error(msg);
+      err.stack = `Error: ${msg}\n    at Storage.exec (/app/applet/server/storage.ts:99:5)`;
+      return err;
+    };
+
+    await withTestServer(
+      async (baseUrl) => {
+        const headers = {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer owner-token',
+        };
+        const validBrandPayload = {
+          brandName: 'Acme Corp',
+          businessDescription: 'B2B analytics tools for operations teams.',
+          industry: 'Software',
+          productsOrServices: 'Analytics suite',
+          targetMarket: 'Mid-market ops teams',
+          primaryLocation: 'London, UK',
+        };
+
+        const cases: Array<{
+          method: string;
+          path: string;
+          body?: unknown;
+          expectedError: string;
+        }> = [
+          {
+            method: 'GET',
+            path: '/api/workspace/overview',
+            expectedError: 'Failed to load workspace overview.',
+          },
+          {
+            method: 'GET',
+            path: '/api/brands',
+            expectedError: 'Failed to load brands.',
+          },
+          {
+            method: 'GET',
+            path: `/api/brands/${OWNED_BRAND_ID}`,
+            expectedError: 'Failed to load brand.',
+          },
+          {
+            method: 'POST',
+            path: '/api/brands',
+            body: validBrandPayload,
+            expectedError: 'Failed to create brand.',
+          },
+          {
+            method: 'PUT',
+            path: `/api/brands/${OWNED_BRAND_ID}`,
+            body: validBrandPayload,
+            expectedError: 'Failed to update brand.',
+          },
+          {
+            method: 'DELETE',
+            path: `/api/brands/${OWNED_BRAND_ID}`,
+            expectedError: 'Failed to delete brand.',
+          },
+          {
+            method: 'PUT',
+            path: '/api/profile',
+            body: { fullName: 'Updated Owner' },
+            expectedError: 'Failed to update profile.',
+          },
+          {
+            method: 'GET',
+            path: `/api/brands/${OWNED_BRAND_ID}/strategy-modules`,
+            expectedError: 'Failed to load strategy modules.',
+          },
+          {
+            method: 'GET',
+            path: `/api/brands/${OWNED_BRAND_ID}/calendars`,
+            expectedError: 'Failed to load content calendars.',
+          },
+          {
+            method: 'GET',
+            path: `/api/brands/${OWNED_BRAND_ID}/content-assets`,
+            expectedError: 'Failed to load content assets.',
+          },
+          {
+            method: 'POST',
+            path: `/api/brands/${OWNED_BRAND_ID}/voice/transcribe`,
+            body: { audioBase64: 'AAAA', mimeType: 'audio/webm' },
+            expectedError: 'Failed to verify brand access for voice transcription.',
+          },
+        ];
+
+        for (const testCase of cases) {
+          const res = await fetch(`${baseUrl}${testCase.path}`, {
+            method: testCase.method,
+            headers,
+            ...(testCase.body !== undefined ? { body: JSON.stringify(testCase.body) } : {}),
+          });
+          assert.equal(
+            res.status,
+            500,
+            `${testCase.method} ${testCase.path} should return HTTP 500`,
+          );
+          const payload = (await res.json()) as { error: string };
+          assert.equal(payload.error, testCase.expectedError);
+          assert.doesNotMatch(
+            payload.error,
+            /PGRST|JWT|ENOENT|ECONNREFUSED|duplicate key|permission denied|\/app\/applet|\.data\/|storage\.ts|\n\s+at\s+/i,
+          );
+        }
+      },
+      {
+        storageFactory: () =>
+          ({
+            listBrands: async () => { throw nextLeak(); },
+            listActivities: async () => { throw nextLeak(); },
+            getProfile: async () => { throw nextLeak(); },
+            getBrand: async () => { throw nextLeak(); },
+            createBrand: async () => { throw nextLeak(); },
+            updateBrand: async () => { throw nextLeak(); },
+            deleteBrand: async () => { throw nextLeak(); },
+            updateProfile: async () => { throw nextLeak(); },
+            listBrandModules: async () => { throw nextLeak(); },
+            listContentCalendars: async () => { throw nextLeak(); },
+            listContentAssets: async () => { throw nextLeak(); },
+          }) as unknown as ReturnType<NonNullable<CreateApiAppOptions['storageFactory']>>,
+      },
+    );
+
+    assert.ok(loggedMessages.length > 0);
+    for (const logLine of loggedMessages) {
+      assert.match(logLine, /\[APIError\] route=/);
+      assert.doesNotMatch(
+        logLine,
+        /PGRST301|JWT expired|\/app\/applet|\.data\/brandflow-db\.json|duplicate key|ECONNREFUSED|at Storage\.exec/,
+      );
+    }
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test('Phase 6 API error handling preserves 400 safe validation messages, 404 BrandAccessError, and /api/profile body validation', async () => {
+  await withTestServer(
+    async (baseUrl) => {
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer owner-token',
+      };
+
+      const badProfileRes = await fetch(`${baseUrl}/api/profile`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(['not-an-object']),
+      });
+      assert.equal(badProfileRes.status, 400);
+      assert.deepEqual(await badProfileRes.json(), {
+        error: 'Request body must be a JSON object.',
+      });
+
+      const missingBrandRes = await fetch(`${baseUrl}/api/brands/${OWNED_BRAND_ID}`, {
+        headers: { Authorization: 'Bearer owner-token' },
+      });
+      assert.equal(missingBrandRes.status, 404);
+      assert.deepEqual(await missingBrandRes.json(), { error: 'Brand not found.' });
+
+      const moduleValRes = await fetch(
+        `${baseUrl}/api/brands/${OWNED_BRAND_ID}/strategy-modules/brandFoundation`,
+        {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({ status: 'in_progress' }),
+        },
+      );
+      assert.equal(moduleValRes.status, 400);
+      assert.deepEqual(await moduleValRes.json(), {
+        error: 'Approve prerequisite brand foundation sections first.',
+      });
+
+      const calendarValRes = await fetch(
+        `${baseUrl}/api/brands/${OWNED_BRAND_ID}/calendars`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ name: 'Test Calendar' }),
+        },
+      );
+      assert.equal(calendarValRes.status, 400);
+      assert.deepEqual(await calendarValRes.json(), {
+        error: 'endDate cannot be earlier than startDate.',
+      });
+
+      const assetValRes = await fetch(
+        `${baseUrl}/api/brands/${OWNED_BRAND_ID}/content-assets`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ title: 'Draft Asset' }),
+        },
+      );
+      assert.equal(assetValRes.status, 400);
+      assert.deepEqual(await assetValRes.json(), {
+        error: 'Platform is required.',
+      });
+    },
+    {
+      storageFactory: () =>
+        ({
+          getBrand: async () => {
+            throw new BrandAccessError('Brand not found or access denied.');
+          },
+          upsertBrandModule: async () => {
+            throw new ModuleValidationError('Approve prerequisite brand foundation sections first.');
+          },
+          createContentCalendar: async () => {
+            throw new CalendarValidationError('endDate cannot be earlier than startDate.');
+          },
+          createContentAsset: async () => {
+            throw new ContentAssetValidationError('Platform is required.');
+          },
+        }) as unknown as ReturnType<NonNullable<CreateApiAppOptions['storageFactory']>>,
+    },
+  );
+});
+
+test('Phase 6 API regression: workspace overview, profile update, and brand lifecycle continue working end-to-end', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brandflow-phase6-'));
+  try {
+    await withTestServer(
+      async (baseUrl) => {
+        const headers = {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer owner-token',
+        };
+
+        const profileRes = await fetch(`${baseUrl}/api/profile`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({ fullName: 'Phase Six Owner', role: 'VP Strategy' }),
+        });
+        assert.equal(profileRes.status, 200);
+        const profileData = (await profileRes.json()) as {
+          profile: { fullName: string; role: string };
+        };
+        assert.equal(profileData.profile.fullName, 'Phase Six Owner');
+        assert.equal(profileData.profile.role, 'VP Strategy');
+
+        const createBrandRes = await fetch(`${baseUrl}/api/brands`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            brandName: 'Phase Six Regression Co',
+            businessDescription: 'Operational strategy platform for B2B service teams.',
+            industry: 'B2B Services',
+            productsOrServices: 'Advisory software',
+            targetMarket: 'Mid-market agencies',
+            primaryLocation: 'London, UK',
+          }),
+        });
+        assert.equal(createBrandRes.status, 201);
+
+        const overviewRes = await fetch(`${baseUrl}/api/workspace/overview`, {
+          headers: { Authorization: 'Bearer owner-token' },
+        });
+        assert.equal(overviewRes.status, 200);
+        const overview = (await overviewRes.json()) as {
+          brands: Array<{ brandName: string }>;
+          profile: { fullName: string };
+          storage: { requiredEnvVars: Array<{ key: string; purpose: string }> };
+        };
+        assert.equal(overview.brands.length, 1);
+        assert.equal(overview.brands[0].brandName, 'Phase Six Regression Co');
+        assert.equal(overview.profile.fullName, 'Phase Six Owner');
+        const geminiEnv = overview.storage.requiredEnvVars.find((v) => v.key === 'GEMINI_API_KEY');
+        assert.ok(geminiEnv);
+        assert.doesNotMatch(geminiEnv.purpose, /Phase 2\+/i);
+      },
+      {
+        storageFactory: (userId, _accessToken, userEmail) =>
+          new LocalJsonStorageRepository(userId, userEmail, tempDir),
+      },
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+

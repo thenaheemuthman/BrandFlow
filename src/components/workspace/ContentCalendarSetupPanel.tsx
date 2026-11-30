@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarDays, Sparkles, SlidersHorizontal } from 'lucide-react';
 import type { ContentCalendarSettings } from '../../types/brand';
 import {
@@ -10,6 +10,12 @@ import {
   planCalendarBatches,
   type ApprovedCalendarContext,
 } from '../../utils/contentCalendarLogic';
+import {
+  buildCalendarSetupSnapshot,
+  createBaselineSnapshot,
+  isSnapshotDirty,
+} from '../../utils/unsavedChanges';
+import { VoiceTextInput } from '../voice';
 
 interface ContentCalendarSetupPanelProps {
   brandName: string;
@@ -18,6 +24,7 @@ interface ContentCalendarSetupPanelProps {
   onGenerate: (name: string, settings: ContentCalendarSettings) => Promise<void>;
   onCreateBlank: (name: string, settings: ContentCalendarSettings) => Promise<void>;
   onCancel?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function ContentCalendarSetupPanel({
@@ -27,6 +34,7 @@ export function ContentCalendarSetupPanel({
   onGenerate,
   onCreateBlank,
   onCancel,
+  onDirtyChange,
 }: ContentCalendarSetupPanelProps) {
   const defaultSettings = useMemo(
     () => buildDefaultCalendarSettings(approvedContext),
@@ -86,6 +94,59 @@ export function ContentCalendarSetupPanel({
       specialDatesOrConstraints,
     ],
   );
+
+  const rawSnapshotInput = useMemo(
+    () =>
+      buildCalendarSetupSnapshot({
+        name,
+        settings: {
+          startDate,
+          durationDays,
+          selectedPlatforms,
+          postsPerWeek,
+          postingFrequencyLabel: `${postsPerWeek} posts per week across ${selectedPlatforms.length || 1} channel(s)`,
+          preferredPostingDays,
+          preferredPostingTime,
+          campaignObjectiveFocus,
+          contentMixPreference,
+          teamCapacityNote,
+          specialDatesOrConstraints,
+        },
+      }),
+    [
+      name,
+      startDate,
+      durationDays,
+      selectedPlatforms,
+      postsPerWeek,
+      preferredPostingDays,
+      preferredPostingTime,
+      campaignObjectiveFocus,
+      contentMixPreference,
+      teamCapacityNote,
+      specialDatesOrConstraints,
+    ],
+  );
+
+  const initialBaselineRef = useRef<string | null>(null);
+  if (initialBaselineRef.current === null) {
+    initialBaselineRef.current = createBaselineSnapshot(rawSnapshotInput);
+  }
+
+  const dirty = useMemo(
+    () => isSnapshotDirty(rawSnapshotInput, initialBaselineRef.current),
+    [rawSnapshotInput],
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   const endDate = useMemo(
     () => computeEndDate(startDate, durationDays),
@@ -377,14 +438,16 @@ export function ContentCalendarSetupPanel({
               <label htmlFor="cal-focus" className="block text-sm font-medium text-slate-700">
                 Campaign or Objective Focus
               </label>
-              <input
+              <VoiceTextInput
                 id="cal-focus"
-                type="text"
                 value={campaignObjectiveFocus}
                 disabled={generating}
-                onChange={(e) => setCampaignObjectiveFocus(e.target.value)}
+                onValueChange={setCampaignObjectiveFocus}
+                voiceLabel="Campaign or Objective Focus"
+                voiceModule="30-Day Content Calendar"
                 placeholder="e.g., Emphasize founder authority and demo conversions"
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                containerClassName="mt-1.5"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
               />
             </div>
 
@@ -407,14 +470,16 @@ export function ContentCalendarSetupPanel({
               <label htmlFor="cal-capacity" className="block text-sm font-medium text-slate-700">
                 Team Capacity / Production Constraints
               </label>
-              <input
+              <VoiceTextInput
                 id="cal-capacity"
-                type="text"
                 value={teamCapacityNote}
                 disabled={generating}
-                onChange={(e) => setTeamCapacityNote(e.target.value)}
+                onValueChange={setTeamCapacityNote}
+                voiceLabel="Team Capacity / Production Constraints"
+                voiceModule="30-Day Content Calendar"
                 placeholder="e.g., Solo founder — limit video shoots to once per week"
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                containerClassName="mt-1.5"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
               />
             </div>
 
@@ -422,14 +487,16 @@ export function ContentCalendarSetupPanel({
               <label htmlFor="cal-dates" className="block text-sm font-medium text-slate-700">
                 Special Dates, Launches, or Blackout Windows
               </label>
-              <input
+              <VoiceTextInput
                 id="cal-dates"
-                type="text"
                 value={specialDatesOrConstraints}
                 disabled={generating}
-                onChange={(e) => setSpecialDatesOrConstraints(e.target.value)}
+                onValueChange={setSpecialDatesOrConstraints}
+                voiceLabel="Special Dates, Launches, or Blackout Windows"
+                voiceModule="30-Day Content Calendar"
                 placeholder="e.g., Skip public holiday on the 15th; Q4 webinar on the 22nd"
-                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                containerClassName="mt-1.5"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
               />
             </div>
           </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   CalendarDays,
@@ -55,7 +55,16 @@ interface BrandWorkspaceViewProps {
   onWorkspaceRefresh?: () => void | Promise<void>;
   onToast: (type: 'success' | 'error', message: string) => void;
   onRequestDelete: (brand: Brand) => void;
-  onDirtyChange: (dirty: boolean) => void;
+  onDirtySourceChange: (sourceKey: string, dirty: boolean) => void;
+  onRequestConfirmDiscard: (
+    onDiscard: () => void,
+    options?: {
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+    },
+  ) => void;
 }
 
 const WORKSPACE_NAV: Array<{
@@ -87,7 +96,8 @@ export function BrandWorkspaceView({
   onWorkspaceRefresh,
   onToast,
   onRequestDelete,
-  onDirtyChange,
+  onDirtySourceChange,
+  onRequestConfirmDiscard,
 }: BrandWorkspaceViewProps) {
   const progress = computeBrandProgress(brand);
   const [pendingStudioHandoff, setPendingStudioHandoff] =
@@ -105,6 +115,39 @@ export function BrandWorkspaceView({
     setPendingStudioHandoff(payload);
     onSelectSection('content-studio');
   };
+
+  const handleFoundationDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:brand-foundation', dirty),
+    [onDirtySourceChange],
+  );
+  const handleMessagingDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:brand-messaging', dirty),
+    [onDirtySourceChange],
+  );
+  const handleCustomerIntelDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:customer-intelligence', dirty),
+    [onDirtySourceChange],
+  );
+  const handleMarketingDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:marketing-strategy', dirty),
+    [onDirtySourceChange],
+  );
+  const handleContentStrategyDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:content-strategy', dirty),
+    [onDirtySourceChange],
+  );
+  const handleCalendarDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:content-calendar', dirty),
+    [onDirtySourceChange],
+  );
+  const handleStudioDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:content-studio', dirty),
+    [onDirtySourceChange],
+  );
+  const handleSettingsDirtyChange = useCallback(
+    (dirty: boolean) => onDirtySourceChange('workspace:brand-settings', dirty),
+    [onDirtySourceChange],
+  );
 
   return (
     <div className="space-y-6">
@@ -469,6 +512,7 @@ export function BrandWorkspaceView({
               onModuleSaved={onModuleSaved}
               onToast={onToast}
               onNavigateToBrandSettings={() => onSelectSection('brand-settings')}
+              onDirtyChange={handleFoundationDirtyChange}
             />
           )}
 
@@ -480,6 +524,7 @@ export function BrandWorkspaceView({
               onToast={onToast}
               onNavigateToBrandFoundation={() => onSelectSection('brand-foundation')}
               onNavigateToBrandSettings={() => onSelectSection('brand-settings')}
+              onDirtyChange={handleMessagingDirtyChange}
             />
           )}
 
@@ -492,6 +537,7 @@ export function BrandWorkspaceView({
               onNavigateToBrandFoundation={() => onSelectSection('brand-foundation')}
               onNavigateToBrandMessaging={() => onSelectSection('brand-messaging')}
               onNavigateToBrandSettings={() => onSelectSection('brand-settings')}
+              onDirtyChange={handleCustomerIntelDirtyChange}
             />
           )}
 
@@ -507,6 +553,7 @@ export function BrandWorkspaceView({
                 onSelectSection('customer-intelligence')
               }
               onNavigateToBrandSettings={() => onSelectSection('brand-settings')}
+              onDirtyChange={handleMarketingDirtyChange}
             />
           )}
 
@@ -525,6 +572,7 @@ export function BrandWorkspaceView({
                 onSelectSection('marketing-strategy')
               }
               onNavigateToBrandSettings={() => onSelectSection('brand-settings')}
+              onDirtyChange={handleContentStrategyDirtyChange}
             />
           )}
 
@@ -536,6 +584,8 @@ export function BrandWorkspaceView({
               onToast={onToast}
               onNavigateToSection={onSelectSection}
               onOpenInContentStudio={handleOpenInContentStudio}
+              onDirtyChange={handleCalendarDirtyChange}
+              onRequestConfirmDiscard={onRequestConfirmDiscard}
             />
           )}
 
@@ -548,6 +598,8 @@ export function BrandWorkspaceView({
               onStudioChanged={() => onWorkspaceRefresh?.()}
               onToast={onToast}
               onNavigateToSection={onSelectSection}
+              onDirtyChange={handleStudioDirtyChange}
+              onRequestConfirmDiscard={onRequestConfirmDiscard}
             />
           )}
 
@@ -559,7 +611,7 @@ export function BrandWorkspaceView({
                 embedded={true}
                 submitting={submitting}
                 serverError={serverError}
-                onDirtyChange={onDirtyChange}
+                onDirtyChange={handleSettingsDirtyChange}
                 onSubmit={onUpdateBrand}
                 onCancel={() => onSelectSection('overview')}
               />

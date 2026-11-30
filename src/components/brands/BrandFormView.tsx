@@ -8,6 +8,7 @@ import {
   normalizeBrandInput,
   validateBrandForm,
 } from '../../utils/brandLogic';
+import { VoiceTextarea } from '../voice';
 
 interface BrandFormViewProps {
   mode: 'create' | 'edit';
@@ -77,6 +78,12 @@ export function BrandFormView({
   useEffect(() => {
     onDirtyChange(isFormDirty(form, initialValues));
   }, [form, initialValues, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange(false);
+    };
+  }, [onDirtyChange]);
 
   const updateField = <K extends keyof BrandFormInput>(
     field: K,
@@ -191,19 +198,23 @@ export function BrandFormView({
               <p className="mt-0.5 text-xs text-slate-500">
                 Summarize what the business does and the core value it delivers.
               </p>
-              <textarea
+              <VoiceTextarea
                 id="business-description"
                 name="businessDescription"
                 required
                 rows={3}
                 value={form.businessDescription}
-                onChange={(e) => updateField('businessDescription', e.target.value)}
+                onValueChange={(next) => updateField('businessDescription', next)}
+                voiceLabel="Business Description"
+                voiceModule="Brand Profile"
+                voiceBrandId={initialBrand?.id ?? null}
                 placeholder="e.g., B2B marketing attribution platform helping SaaS revenue teams connect content and campaigns to pipeline."
                 aria-invalid={Boolean(errors.businessDescription)}
                 aria-describedby={
                   errors.businessDescription ? 'business-description-error' : undefined
                 }
-                className={`mt-1.5 ${inputClassName(Boolean(errors.businessDescription))}`}
+                containerClassName="mt-1.5"
+                className={inputClassName(Boolean(errors.businessDescription))}
               />
               {errors.businessDescription && (
                 <p
@@ -290,19 +301,23 @@ export function BrandFormView({
               >
                 Products or Services <span className="text-red-600">*</span>
               </label>
-              <textarea
+              <VoiceTextarea
                 id="products-services"
                 name="productsOrServices"
                 required
                 rows={2}
                 value={form.productsOrServices}
-                onChange={(e) => updateField('productsOrServices', e.target.value)}
+                onValueChange={(next) => updateField('productsOrServices', next)}
+                voiceLabel="Products or Services"
+                voiceModule="Brand Profile"
+                voiceBrandId={initialBrand?.id ?? null}
                 placeholder="e.g., Attribution software subscription, executive onboarding, and custom analytics integrations"
                 aria-invalid={Boolean(errors.productsOrServices)}
                 aria-describedby={
                   errors.productsOrServices ? 'products-services-error' : undefined
                 }
-                className={`mt-1.5 ${inputClassName(Boolean(errors.productsOrServices))}`}
+                containerClassName="mt-1.5"
+                className={inputClassName(Boolean(errors.productsOrServices))}
               />
               {errors.productsOrServices && (
                 <p
@@ -434,14 +449,18 @@ export function BrandFormView({
                   >
                     Existing Brand Mission
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     id="existing-mission"
                     name="existingMission"
                     rows={2}
                     value={form.existingMission ?? ''}
-                    onChange={(e) => updateField('existingMission', e.target.value)}
+                    onValueChange={(next) => updateField('existingMission', next)}
+                    voiceLabel="Existing Brand Mission"
+                    voiceModule="Brand Profile"
+                    voiceBrandId={initialBrand?.id ?? null}
                     placeholder="Current mission statement, if established"
-                    className={`mt-1.5 ${inputClassName(false)}`}
+                    containerClassName="mt-1.5"
+                    className={inputClassName(false)}
                   />
                 </div>
 
@@ -452,14 +471,18 @@ export function BrandFormView({
                   >
                     Existing Brand Vision
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     id="existing-vision"
                     name="existingVision"
                     rows={2}
                     value={form.existingVision ?? ''}
-                    onChange={(e) => updateField('existingVision', e.target.value)}
+                    onValueChange={(next) => updateField('existingVision', next)}
+                    voiceLabel="Existing Brand Vision"
+                    voiceModule="Brand Profile"
+                    voiceBrandId={initialBrand?.id ?? null}
                     placeholder="Long-term brand aspiration, if established"
-                    className={`mt-1.5 ${inputClassName(false)}`}
+                    containerClassName="mt-1.5"
+                    className={inputClassName(false)}
                   />
                 </div>
 
@@ -470,16 +493,18 @@ export function BrandFormView({
                   >
                     Current Marketing Challenges
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     id="marketing-challenges"
                     name="marketingChallenges"
                     rows={2}
                     value={form.marketingChallenges ?? ''}
-                    onChange={(e) =>
-                      updateField('marketingChallenges', e.target.value)
-                    }
+                    onValueChange={(next) => updateField('marketingChallenges', next)}
+                    voiceLabel="Current Marketing Challenges"
+                    voiceModule="Brand Profile"
+                    voiceBrandId={initialBrand?.id ?? null}
                     placeholder="e.g., Inconsistent messaging across channels, low organic pipeline conversion"
-                    className={`mt-1.5 ${inputClassName(false)}`}
+                    containerClassName="mt-1.5"
+                    className={inputClassName(false)}
                   />
                 </div>
 
@@ -490,14 +515,18 @@ export function BrandFormView({
                   >
                     Business Goals
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     id="business-goals"
                     name="businessGoals"
                     rows={2}
                     value={form.businessGoals ?? ''}
-                    onChange={(e) => updateField('businessGoals', e.target.value)}
+                    onValueChange={(next) => updateField('businessGoals', next)}
+                    voiceLabel="Business Goals"
+                    voiceModule="Brand Profile"
+                    voiceBrandId={initialBrand?.id ?? null}
                     placeholder="e.g., Expand enterprise awareness, double inbound demo requests over 6 months"
-                    className={`mt-1.5 ${inputClassName(false)}`}
+                    containerClassName="mt-1.5"
+                    className={inputClassName(false)}
                   />
                 </div>
 
@@ -508,14 +537,18 @@ export function BrandFormView({
                   >
                     Competitors
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     id="competitors"
                     name="competitors"
                     rows={2}
                     value={form.competitors ?? ''}
-                    onChange={(e) => updateField('competitors', e.target.value)}
+                    onValueChange={(next) => updateField('competitors', next)}
+                    voiceLabel="Competitors"
+                    voiceModule="Brand Profile"
+                    voiceBrandId={initialBrand?.id ?? null}
                     placeholder="Key direct or indirect competitors"
-                    className={`mt-1.5 ${inputClassName(false)}`}
+                    containerClassName="mt-1.5"
+                    className={inputClassName(false)}
                   />
                 </div>
 
@@ -526,14 +559,18 @@ export function BrandFormView({
                   >
                     Additional Notes
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     id="additional-notes"
                     name="additionalNotes"
                     rows={2}
                     value={form.additionalNotes ?? ''}
-                    onChange={(e) => updateField('additionalNotes', e.target.value)}
+                    onValueChange={(next) => updateField('additionalNotes', next)}
+                    voiceLabel="Additional Notes"
+                    voiceModule="Brand Profile"
+                    voiceBrandId={initialBrand?.id ?? null}
                     placeholder="Any constraints, tone preferences, or reference points"
-                    className={`mt-1.5 ${inputClassName(false)}`}
+                    containerClassName="mt-1.5"
+                    className={inputClassName(false)}
                   />
                 </div>
               </div>

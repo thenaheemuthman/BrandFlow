@@ -6,6 +6,10 @@ import type {
   ContentAssetBody,
   ContentAssetFormatCategory,
   ContentAssetStatus,
+  ContentAssetWithVersions,
+  ContentCalendar,
+  ContentCalendarItem,
+  ContentCalendarWithItems,
   ContentCarouselSlide,
   ContentLengthPreference,
   ContentStudioGenerationOptions,
@@ -979,3 +983,274 @@ export function formatAssetAsPlainText(asset: ContentAsset): string {
 
   return lines.join('\n').trim();
 }
+
+export interface StudioWorkspaceFetcher {
+  listStrategyModules: (brandId: string) => Promise<{ modules: BrandStrategyModule[] }>;
+  listContentCalendars: (brandId: string) => Promise<{ calendars: ContentCalendar[] }>;
+  listContentAssets: (brandId: string) => Promise<{ assets: ContentAsset[] }>;
+  getContentCalendar: (
+    brandId: string,
+    calendarId: string,
+  ) => Promise<{ calendar: ContentCalendarWithItems }>;
+  getContentAsset: (
+    brandId: string,
+    assetId: string,
+  ) => Promise<{ asset: ContentAssetWithVersions | null }>;
+}
+
+export type StudioWorkspaceLoadResult =
+  | { status: 'stale' }
+  | {
+      status: 'loaded';
+      brandId: string;
+      strategyModules: BrandStrategyModule[];
+      calendarWithItems: ContentCalendarWithItems | null;
+      assets: ContentAsset[];
+      activeAsset: ContentAssetWithVersions | null;
+      showComposer: boolean;
+      approvedContext: StudioApprovedContext;
+      defaultOptions: ContentStudioGenerationOptions;
+    };
+
+export function getStudioHandoffIdentityKey(
+  handoff: ContentStudioHandoffPayload | null | undefined,
+): string | null {
+  if (!handoff) return null;
+  const brandId = asString(handoff.brandId);
+  const calendarId = asString(handoff.calendarId);
+  const calendarItemId = asString(handoff.calendarItemId);
+  if (!brandId || !calendarId || !calendarItemId) return null;
+  return `${brandId}:${calendarId}:${calendarItemId}:${asString(handoff.scheduledDate)}:${asString(handoff.title)}`;
+}
+
+export function shouldProcessStudioHandoff(params: {
+  loading: boolean;
+  loadedBrandId: string | null;
+  brandId: string;
+  initialHandoff: ContentStudioHandoffPayload | null | undefined;
+  processedHandoffRefCurrent: ContentStudioHandoffPayload | null;
+  processedHandoffKey: string | null;
+}): {
+  shouldProcess: boolean;
+  handoffKey: string | null;
+} {
+  if (params.loading || params.loadedBrandId !== params.brandId) {
+    return { shouldProcess: false, handoffKey: null };
+  }
+  const handoff = params.initialHandoff;
+  if (!handoff) {
+    return { shouldProcess: false, handoffKey: null };
+  }
+  if (params.processedHandoffRefCurrent === handoff) {
+    return { shouldProcess: false, handoffKey: getStudioHandoffIdentityKey(handoff) };
+  }
+  const key = getStudioHandoffIdentityKey(handoff);
+  if (key && params.processedHandoffKey === key) {
+    return { shouldProcess: false, handoffKey: key };
+  }
+  return { shouldProcess: true, handoffKey: key };
+}
+
+export function shouldReloadStudioWorkspace(
+  loadedBrandId: string | null,
+  currentBrandId: string,
+): boolean {
+  return loadedBrandId !== currentBrandId;
+}
+
+export function reconcileAssetsAfterUpsert(
+  existingAssets: readonly ContentAsset[],
+  updatedAsset: ContentAsset,
+): ContentAsset[] {
+  const exists = existingAssets.some((a) => a.id === updatedAsset.id);
+  if (!exists) {
+    return [updatedAsset, ...existingAssets];
+  }
+  return existingAssets.map((a) => (a.id === updatedAsset.id ? updatedAsset : a));
+}
+
+export function reconcileStateAfterAssetMissingOrDeleted(params: {
+  assets: readonly ContentAsset[];
+  activeAssetId: string | null;
+  missingAssetId: string;
+}): {
+  assets: ContentAsset[];
+  shouldClearActiveAsset: boolean;
+  shouldShowComposer: boolean | null;
+} {
+  const remaining = params.assets.filter((a) => a.id !== params.missingAssetId);
+  const wasActive = params.activeAssetId === params.missingAssetId;
+  return {
+    assets: remaining,
+    shouldClearActiveAsset: wasActive,
+    shouldShowComposer: wasActive ? true : null,
+  };
+}
+
+export async function fetchStudioWorkspaceSnapshot(params: {
+  brandId: string;
+  getBrandSnapshot: () => Brand;
+  requestSeq: number;
+  isLatestSeq: (seq: number) => boolean;
+  fetcher: StudioWorkspaceFetcher;
+  hasValidPendingHandoff: boolean;
+  preserveAssetId?: string | null;
+}): Promise<StudioWorkspaceLoadResult> {
+  const { brandId, requestSeq, isLatestSeq, fetcher } = params;
+
+  const [modulesRes, calendarsRes, assetsRes] = await Promise.all([
+    fetcher.listStrategyModules(brandId),
+    fetcher.listContentCalendars(brandId),
+    fetcher.listContentAssets(brandId),
+  ]);
+
+  if (!isLatestSeq(requestSeq)) {
+    return { status: 'stale' };
+  }
+
+  const brandModules = modulesRes.modules.filter((m) => m.brandId === brandId);
+  const brandCalendars = calendarsRes.calendars.filter((c) => c.brandId === brandId);
+  let brandAssets = assetsRes.assets.filter((a) => a.brandId === brandId);
+
+  const activeCalendars = brandCalendars.filter((c) => c.status !== 'archived');
+  let loadedCal: ContentCalendarWithItems | null = null;
+  if (activeCalendars.length > 0) {
+    const settled = await Promise.allSettled(
+      activeCalendars.map((cal) => fetcher.getContentCalendar(brandId, cal.id)),
+    );
+    const combinedItems: ContentCalendarItem[] = [];
+    let primaryCal: ContentCalendarWithItems | null = null;
+    const seenItemIds = new Set<string>();
+
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value.calendar && res.value.calendar.brandId === brandId) {
+        const cal = res.value.calendar;
+        if (!primaryCal) primaryCal = cal;
+        const calName = cal.name || 'Calendar';
+        for (const item of cal.items ?? []) {
+          if (seenItemIds.has(item.id)) continue;
+          seenItemIds.add(item.id);
+          const annotatedItem =
+            activeCalendars.length > 1 && !item.title.includes(`[${calName}]`)
+              ? { ...item, title: `${item.title} [${calName}]` }
+              : item;
+          combinedItems.push(annotatedItem);
+        }
+      }
+    }
+    if (primaryCal) {
+      loadedCal = {
+        ...primaryCal,
+        items: combinedItems,
+      };
+    }
+  }
+
+  const latestBrand = getBrandSnapshotOrThrow(params.getBrandSnapshot, brandId);
+  const approvedContext = extractStudioApprovedContext(latestBrand, brandModules);
+  const defaultOptions = buildDefaultGenerationOptions(approvedContext, null);
+
+  let activeAsset: ContentAssetWithVersions | null = null;
+  let showComposer = true;
+
+  if (!params.hasValidPendingHandoff && brandAssets.length > 0) {
+    const preferredAsset =
+      (params.preserveAssetId
+        ? brandAssets.find((a) => a.id === params.preserveAssetId)
+        : undefined) ?? brandAssets[0];
+
+    try {
+      const { asset } = await fetcher.getContentAsset(brandId, preferredAsset.id);
+      if (!isLatestSeq(requestSeq)) {
+        return { status: 'stale' };
+      }
+      if (asset && asset.brandId === brandId) {
+        activeAsset = asset;
+        showComposer = false;
+      } else {
+        brandAssets = brandAssets.filter((a) => a.id !== preferredAsset.id);
+        activeAsset = null;
+        showComposer = true;
+      }
+    } catch {
+      if (!isLatestSeq(requestSeq)) {
+        return { status: 'stale' };
+      }
+      // If the preferred asset was concurrently deleted/unavailable, fall back cleanly without failing the workspace load.
+      brandAssets = brandAssets.filter((a) => a.id !== preferredAsset.id);
+      activeAsset = null;
+      showComposer = true;
+    }
+  }
+
+  return {
+    status: 'loaded',
+    brandId,
+    strategyModules: brandModules,
+    calendarWithItems: loadedCal,
+    assets: brandAssets,
+    activeAsset,
+    showComposer,
+    approvedContext,
+    defaultOptions,
+  };
+}
+
+function getBrandSnapshotOrThrow(getBrandSnapshot: () => Brand, brandId: string): Brand {
+  const brand = getBrandSnapshot();
+  if (brand.id !== brandId) {
+    return { ...brand, id: brandId };
+  }
+  return brand;
+}
+
+export function isAssetNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const maybeStatus = (err as { status?: unknown }).status;
+  if (maybeStatus === 404) return true;
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : '';
+  return /\b(404|not found|does not exist|no longer exists)\b/i.test(msg);
+}
+
+export function computeStudioAdaptationTargetPlatform(
+  currentPlatform: string,
+  approvedPlatforms: readonly string[] = [],
+): string {
+  const norm = (currentPlatform || '').trim().toLowerCase();
+  const differentApproved = approvedPlatforms.find((p) => p.trim().toLowerCase() !== norm);
+  if (differentApproved) return differentApproved;
+  const fallbacks = ['LinkedIn', 'Instagram', 'X / Twitter', 'TikTok', 'Email Newsletter'];
+  const differentFallback = fallbacks.find((p) => p.trim().toLowerCase() !== norm);
+  return differentFallback || 'LinkedIn';
+}
+
+export interface StudioEditorRefinementState {
+  targetPlatform: string;
+  expandedRefineAction: ContentStudioRefinementAction | null;
+  refineInstructions: string;
+  selectedSectionText: string;
+  targetTone: string;
+}
+
+export function resetStudioEditorRefinementState(params: {
+  assetPlatform: string;
+  assetToneOfVoice?: string | null;
+  approvedPlatforms?: readonly string[];
+}): StudioEditorRefinementState {
+  return {
+    targetPlatform: computeStudioAdaptationTargetPlatform(
+      params.assetPlatform,
+      params.approvedPlatforms ?? [],
+    ),
+    expandedRefineAction: null,
+    refineInstructions: '',
+    selectedSectionText: '',
+    targetTone: params.assetToneOfVoice || '',
+  };
+}
+

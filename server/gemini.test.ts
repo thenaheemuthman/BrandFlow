@@ -156,7 +156,7 @@ test('generateGeminiContent invokes client cleanly with mocked provider and sani
             models: {
               async generateContent(params) {
                 seenModel = params.model;
-                seenContents = params.contents;
+                seenContents = typeof params.contents === 'string' ? params.contents : '';
                 hadSignal = Boolean(params.config?.abortSignal);
                 return { text: '  Deliver proactive preventive care.  ' };
               },

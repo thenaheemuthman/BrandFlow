@@ -592,3 +592,47 @@ test('manual validation, duplication, filtering, views, stats, and Content Studi
     /mismatched brand or calendar IDs/i,
   );
 });
+
+test('DEF-07: calendar item input validation enforces active calendar date window boundaries and date formats', () => {
+  const allowed = ['LinkedIn'];
+  const start = '2026-12-01';
+  const end = '2026-12-30';
+
+  const baseInput = {
+    title: 'Valid Entry Title',
+    platform: 'LinkedIn',
+    contentPillar: 'Positioning',
+    contentFormat: 'Post',
+    coreMessage: 'Core messaging details.',
+  };
+
+  // 1. First valid date (start)
+  assert.equal(
+    validateCalendarItemInput({ ...baseInput, scheduledDate: start }, allowed, start, end),
+    null,
+  );
+
+  // 2. Last valid date (end)
+  assert.equal(
+    validateCalendarItemInput({ ...baseInput, scheduledDate: end }, allowed, start, end),
+    null,
+  );
+
+  // 3. One day before calendar (out of bounds)
+  assert.match(
+    validateCalendarItemInput({ ...baseInput, scheduledDate: '2026-11-30' }, allowed, start, end) ?? '',
+    /fall within the active calendar window/i,
+  );
+
+  // 4. One day after calendar (out of bounds)
+  assert.match(
+    validateCalendarItemInput({ ...baseInput, scheduledDate: '2026-12-31' }, allowed, start, end) ?? '',
+    /fall within the active calendar window/i,
+  );
+
+  // 5. Invalid date format
+  assert.match(
+    validateCalendarItemInput({ ...baseInput, scheduledDate: '2026/12/15' }, allowed, start, end) ?? '',
+    /valid YYYY-MM-DD date/i,
+  );
+});

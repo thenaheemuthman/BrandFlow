@@ -62,11 +62,73 @@ function trimStringArray(
   return out.length > 0 ? out : undefined;
 }
 
+function extractApprovedFoundationValues(
+  content: Record<string, unknown>,
+  maxItems: number,
+  maxItemChars: number,
+): string[] | undefined {
+  const summary = isRecord(content.approvedSummary) ? content.approvedSummary : null;
+  const rawSources: unknown[] = [];
+
+  if (summary && Array.isArray(summary.coreValues)) {
+    rawSources.push(...summary.coreValues);
+  } else if (summary && isRecord(summary.coreValues) && Array.isArray(summary.coreValues.attributes)) {
+    rawSources.push(...summary.coreValues.attributes);
+  } else if (summary && isRecord(summary.coreValues) && Array.isArray(summary.coreValues.values)) {
+    rawSources.push(...summary.coreValues.values);
+  } else if (isRecord(content.coreValues) && content.coreValues.approved === true) {
+    if (Array.isArray(content.coreValues.values)) {
+      rawSources.push(...content.coreValues.values);
+    } else if (Array.isArray(content.coreValues.attributes)) {
+      rawSources.push(...content.coreValues.attributes);
+    }
+  } else if (Array.isArray(content.coreValues)) {
+    rawSources.push(...content.coreValues);
+  }
+
+  const normalized = rawSources
+    .map((entry) => {
+      if (typeof entry === 'string') return entry;
+      if (isRecord(entry)) {
+        const name = asTrimmedString(entry.name || entry.value || entry.title);
+        return name;
+      }
+      return '';
+    })
+    .filter(Boolean);
+
+  return trimStringArray(normalized, maxItems, maxItemChars);
+}
+
+function extractApprovedFoundationStatement(
+  content: Record<string, unknown>,
+  key: 'mission' | 'purpose',
+): string {
+  const summary = isRecord(content.approvedSummary) ? content.approvedSummary : null;
+  const summaryStmtKey = key === 'mission' ? 'missionStatement' : 'purposeStatement';
+
+  if (summary) {
+    const fromSummary =
+      asTrimmedString(summary[summaryStmtKey]) ||
+      asTrimmedString(summary[key]) ||
+      (isRecord(summary[key]) ? asTrimmedString(summary[key].statement) : '');
+    if (fromSummary) return fromSummary;
+  }
+
+  const section = content[key];
+  if (isRecord(section)) {
+    if (section.approved === false) return '';
+    return asTrimmedString(section.statement);
+  }
+
+  return asTrimmedString(content[summaryStmtKey]) || asTrimmedString(content[key]);
+}
+
 /**
  * Priority 1: Brand Foundation & Brand Messaging (identity, positioning,
  * value proposition, pillars, voice & tone guardrails).
  */
-function compactStudioBrandSummary(
+export function compactStudioBrandSummary(
   verifiedContext: VerifiedBrandContext,
   tier: CompactionTier,
 ): Record<string, unknown> {
@@ -82,14 +144,28 @@ function compactStudioBrandSummary(
     if (typeof f.positioning === 'string' && f.positioning) {
       compactF.positioning = trimSentenceBounded(f.positioning, maxField);
     }
-    if (typeof f.mission === 'string' && f.mission && tier !== 'ultra') {
-      compactF.mission = trimSentenceBounded(f.mission, maxField);
+    if (Array.isArray(f.differentiationAttributes)) {
+      const diff = trimStringArray(
+        f.differentiationAttributes,
+        tier === 'ultra' ? 2 : tier === 'minimal' ? 3 : 4,
+        tier === 'ultra' ? 40 : 65,
+      );
+      if (diff) compactF.differentiationAttributes = diff;
     }
-    if (typeof f.purpose === 'string' && f.purpose && (tier === 'full' || tier === 'lean')) {
-      compactF.purpose = trimSentenceBounded(f.purpose, maxField);
+    const mission = extractApprovedFoundationStatement(foundationMod.content, 'mission');
+    if (mission && tier !== 'ultra') {
+      compactF.mission = trimSentenceBounded(mission, maxField);
     }
-    if (Array.isArray(f.coreValues) && tier !== 'ultra') {
-      const vals = trimStringArray(f.coreValues, tier === 'minimal' ? 3 : 4, 45);
+    const purpose = extractApprovedFoundationStatement(foundationMod.content, 'purpose');
+    if (purpose && (tier === 'full' || tier === 'lean')) {
+      compactF.purpose = trimSentenceBounded(purpose, maxField);
+    }
+    if (tier !== 'ultra') {
+      const vals = extractApprovedFoundationValues(
+        foundationMod.content,
+        tier === 'minimal' ? 3 : 4,
+        45,
+      );
       if (vals) compactF.coreValues = vals;
     }
     if (Object.keys(compactF).length > 0) out.foundation = compactF;
@@ -104,8 +180,12 @@ function compactStudioBrandSummary(
     );
     const maxField = tier === 'ultra' ? 95 : tier === 'minimal' ? 130 : tier === 'lean' ? 170 : 220;
     const compactM: Record<string, unknown> = {};
-    if (typeof m.valueProposition === 'string' && m.valueProposition) {
-      compactM.valueProposition = trimSentenceBounded(m.valueProposition, maxField);
+    const cvp =
+      (typeof m.coreValueProposition === 'string' && m.coreValueProposition) ||
+      (typeof govVoice.coreValueProposition === 'string' && govVoice.coreValueProposition) ||
+      '';
+    if (cvp) {
+      compactM.coreValueProposition = trimSentenceBounded(cvp, maxField);
     }
     if (Array.isArray(m.messagingPillars)) {
       const pillars = trimStringArray(
@@ -115,8 +195,25 @@ function compactStudioBrandSummary(
       );
       if (pillars) compactM.pillars = pillars;
     }
-    if (govVoice.voiceTone) {
-      compactM.voiceAndTone = govVoice.voiceTone;
+    if (isRecord(govVoice.voiceAndTone)) {
+      compactM.voiceAndTone = govVoice.voiceAndTone;
+    } else if (isRecord(m.voiceAndTone)) {
+      const voiceObj: Record<string, unknown> = {};
+      const attrs = trimStringArray(
+        m.voiceAndTone.attributes,
+        tier === 'ultra' || tier === 'minimal' ? 3 : 5,
+        55,
+      );
+      if (attrs) voiceObj.attributes = attrs;
+      const guardrails = trimStringArray(
+        m.voiceAndTone.guardrails,
+        tier === 'ultra' || tier === 'minimal' ? 3 : 5,
+        tier === 'ultra' || tier === 'minimal' ? 75 : 110,
+      );
+      if (guardrails) voiceObj.guardrails = guardrails;
+      if (Object.keys(voiceObj).length > 0) {
+        compactM.voiceAndTone = voiceObj;
+      }
     } else if (typeof m.voiceAndTone === 'string' && m.voiceAndTone) {
       compactM.voiceAndTone = trimSentenceBounded(m.voiceAndTone, maxField);
     }
@@ -229,7 +326,17 @@ function compactStudioStrategySummary(
   const compactGovernance = governance
     .filter((g): g is Record<string, unknown> => isRecord(g) && g.approved !== false)
     .slice(0, tier === 'ultra' ? 1 : 2)
-    .map((g) => trimSentenceBounded(asTrimmedString(g.ruleTitle || g.rule || g.description), 85))
+    .map((g) => {
+      const title = asTrimmedString(g.title || g.ruleTitle || g.rule || g.description || g.statement);
+      const category = asTrimmedString(g.category);
+      const compliance = asTrimmedString(g.brandVoiceCompliance || g.messagingConsistency);
+      const parts = [
+        title,
+        category ? `[${category}]` : '',
+        compliance ? `(Compliance: ${compliance})` : '',
+      ].filter(Boolean);
+      return trimSentenceBounded(parts.join(' — '), 140);
+    })
     .filter(Boolean);
 
   return {

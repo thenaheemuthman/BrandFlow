@@ -16,9 +16,14 @@ import {
   GeminiConfigError,
   GeminiProviderError,
   GeminiTimeoutError,
+  GeminiVoiceValidationError,
+  VOICE_REQUEST_BODY_LIMIT,
   generateGeminiContent,
+  transcribeAndRefineAudio,
   validateAiGenerateBody,
+  validateVoiceTranscribeBody,
   type GeminiGenerateFn,
+  type GeminiVoiceTranscribeFn,
 } from './gemini.ts';
 import type {
   AiErrorCategory,
@@ -121,7 +126,50 @@ function validateUpsertModuleBody(
   return { data };
 }
 
-function handleModuleError(res: Response, err: unknown, fallbackMessage: string) {
+function logSanitizedApiError(
+  routeLabel: string,
+  err: unknown,
+  requestId?: string,
+) {
+  const errorName = err instanceof Error && err.name ? err.name : 'UnknownError';
+  const pgCode =
+    err &&
+    typeof err === 'object' &&
+    'pgCode' in err &&
+    typeof (err as { pgCode?: unknown }).pgCode === 'string'
+      ? (err as { pgCode: string }).pgCode
+      : undefined;
+  const upstreamStatus =
+    err &&
+    typeof err === 'object' &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+  const fields = [`[APIError] route=${routeLabel}`, `errorName=${errorName}`];
+  if (pgCode) fields.push(`pgCode=${pgCode}`);
+  if (upstreamStatus !== undefined) fields.push(`upstreamStatus=${upstreamStatus}`);
+  if (requestId) fields.push(`requestId=${requestId}`);
+  // Log only sanitized diagnostic metadata — never raw err.message, stack traces, secrets, tokens, SQL, or paths.
+  console.error(fields.join(' '));
+}
+
+function handleInternalApiError(
+  res: Response,
+  err: unknown,
+  routeLabel: string,
+  fallbackMessage: string,
+) {
+  logSanitizedApiError(routeLabel, err);
+  res.status(500).json({ error: fallbackMessage });
+}
+
+function handleModuleError(
+  res: Response,
+  err: unknown,
+  fallbackMessage: string,
+  routeLabel = 'module_route',
+) {
   if (err instanceof BrandAccessError) {
     res.status(404).json({ error: 'Brand not found.' });
     return;
@@ -134,7 +182,7 @@ function handleModuleError(res: Response, err: unknown, fallbackMessage: string)
     res.status(400).json({ error: err.message });
     return;
   }
-  res.status(500).json({ error: err instanceof Error ? err.message : fallbackMessage });
+  handleInternalApiError(res, err, routeLabel, fallbackMessage);
 }
 
 /**
@@ -229,6 +277,7 @@ function getStorage(req: Request) {
 
 export interface CreateApiAppOptions {
   generateAiContent?: GeminiGenerateFn;
+  transcribeVoiceAudio?: GeminiVoiceTranscribeFn;
   storageFactory?: (userId: string, accessToken: string, userEmail: string) => StorageRepository;
 }
 
@@ -237,6 +286,9 @@ export function createApiApp(options?: CreateApiAppOptions) {
   const generateAi: GeminiGenerateFn =
     options?.generateAiContent ??
     ((input, diagnostics) => generateGeminiContent(input, { diagnostics }));
+  const transcribeVoice: GeminiVoiceTranscribeFn =
+    options?.transcribeVoiceAudio ??
+    ((input, diagnostics) => transcribeAndRefineAudio(input, { diagnostics }));
   const resolveStorage = (req: Request): StorageRepository => {
     const authReq = req as AuthenticatedRequest;
     if (!authReq.authenticatedUser || !authReq.accessToken) {
@@ -259,6 +311,8 @@ export function createApiApp(options?: CreateApiAppOptions) {
   app.use('/api', requireOwner);
   app.use('/api/ai/generate', express.json({ limit: AI_REQUEST_BODY_LIMIT }));
   app.use('/api/brands/:id/prompts/execute', express.json({ limit: AI_REQUEST_BODY_LIMIT }));
+  app.use('/api/voice/transcribe', express.json({ limit: VOICE_REQUEST_BODY_LIMIT }));
+  app.use('/api/brands/:id/voice/transcribe', express.json({ limit: VOICE_REQUEST_BODY_LIMIT }));
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/workspace/overview', async (req, res) => {
@@ -269,22 +323,40 @@ export function createApiApp(options?: CreateApiAppOptions) {
       ]);
       res.json({ brands, activities, profile, storage: storage.getStorageStatus() });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load workspace overview.' });
+      handleInternalApiError(
+        res,
+        err,
+        'GET /api/workspace/overview',
+        'Failed to load workspace overview.',
+      );
     }
   });
 
   app.get('/api/brands', async (req, res) => {
     try { res.json({ brands: await resolveStorage(req).listBrands() }); }
-    catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load brands.' }); }
+    catch (err) {
+      handleInternalApiError(res, err, 'GET /api/brands', 'Failed to load brands.');
+    }
   });
 
   app.get('/api/brands/:id', async (req, res) => {
+    const brandId = req.params.id.trim();
+    if (!isValidBrandId(brandId)) {
+      res.status(400).json({ error: 'Invalid brand ID.' });
+      return;
+    }
     try {
       const storage = resolveStorage(req);
-      const brand = await storage.getBrand(req.params.id, req.query.trackAccess === 'true');
+      const brand = await storage.getBrand(brandId, req.query.trackAccess === 'true');
       if (!brand) { res.status(404).json({ error: 'Brand not found.' }); return; }
       res.json({ brand, activities: await storage.listActivities(brand.id) });
-    } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load brand.' }); }
+    } catch (err) {
+      if (err instanceof BrandAccessError) {
+        res.status(404).json({ error: 'Brand not found.' });
+        return;
+      }
+      handleInternalApiError(res, err, 'GET /api/brands/:id', 'Failed to load brand.');
+    }
   });
 
   app.post('/api/brands', async (req, res) => {
@@ -293,26 +365,50 @@ export function createApiApp(options?: CreateApiAppOptions) {
       const validationError = validateServerBrandInput(payload);
       if (validationError) { res.status(400).json({ error: validationError }); return; }
       res.status(201).json({ brand: await resolveStorage(req).createBrand(payload) });
-    } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create brand.' }); }
+    } catch (err) {
+      handleInternalApiError(res, err, 'POST /api/brands', 'Failed to create brand.');
+    }
   });
 
   app.put('/api/brands/:id', async (req, res) => {
+    const brandId = req.params.id.trim();
+    if (!isValidBrandId(brandId)) {
+      res.status(400).json({ error: 'Invalid brand ID.' });
+      return;
+    }
     try {
       const payload = (req.body ?? {}) as BrandFormInput;
       const validationError = validateServerBrandInput(payload);
       if (validationError) { res.status(400).json({ error: validationError }); return; }
-      const updated = await resolveStorage(req).updateBrand(req.params.id, payload);
+      const updated = await resolveStorage(req).updateBrand(brandId, payload);
       if (!updated) { res.status(404).json({ error: 'Brand not found.' }); return; }
       res.json({ brand: updated });
-    } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update brand.' }); }
+    } catch (err) {
+      if (err instanceof BrandAccessError) {
+        res.status(404).json({ error: 'Brand not found.' });
+        return;
+      }
+      handleInternalApiError(res, err, 'PUT /api/brands/:id', 'Failed to update brand.');
+    }
   });
 
   app.delete('/api/brands/:id', async (req, res) => {
+    const brandId = req.params.id.trim();
+    if (!isValidBrandId(brandId)) {
+      res.status(400).json({ error: 'Invalid brand ID.' });
+      return;
+    }
     try {
-      const deleted = await resolveStorage(req).deleteBrand(req.params.id);
+      const deleted = await resolveStorage(req).deleteBrand(brandId);
       if (!deleted) { res.status(404).json({ error: 'Brand not found.' }); return; }
       res.json({ deleted: true });
-    } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete brand.' }); }
+    } catch (err) {
+      if (err instanceof BrandAccessError) {
+        res.status(404).json({ error: 'Brand not found.' });
+        return;
+      }
+      handleInternalApiError(res, err, 'DELETE /api/brands/:id', 'Failed to delete brand.');
+    }
   });
 
   app.get('/api/brands/:id/strategy-modules', async (req, res) => {
@@ -325,7 +421,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       const modules = await resolveStorage(req).listBrandModules(brandId);
       res.json({ modules });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to load strategy modules.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to load strategy modules.',
+        'GET /api/brands/:id/strategy-modules',
+      );
     }
   });
 
@@ -351,7 +452,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ module });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to load strategy module.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to load strategy module.',
+        'GET /api/brands/:id/strategy-modules/:moduleKey',
+      );
     }
   });
 
@@ -378,7 +484,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       const module = await resolveStorage(req).upsertBrandModule(brandId, moduleKey, data);
       res.json({ module });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to save strategy module.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to save strategy module.',
+        'PUT /api/brands/:id/strategy-modules/:moduleKey',
+      );
     }
   });
 
@@ -404,7 +515,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ deleted: true });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to delete strategy module.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to delete strategy module.',
+        'DELETE /api/brands/:id/strategy-modules/:moduleKey',
+      );
     }
   });
 
@@ -430,6 +546,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
         });
         return;
       }
+      logSanitizedApiError('POST /api/ai/generate', err);
       sendGatewaySafeError(
         res,
         502,
@@ -719,6 +836,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
     const body = req.body as {
       items?: unknown;
       replaceBatchIndex?: unknown;
+      operationId?: unknown;
     };
     if (!body || !Array.isArray(body.items) || body.items.length === 0) {
       res.status(400).json({ error: 'items must be a non-empty array of calendar entries.' });
@@ -728,16 +846,44 @@ export function createApiApp(options?: CreateApiAppOptions) {
       res.status(400).json({ error: 'Batch cannot exceed 35 calendar entries at once.' });
       return;
     }
-    const replaceBatchIndex =
-      typeof body.replaceBatchIndex === 'number' && Number.isInteger(body.replaceBatchIndex)
-        ? body.replaceBatchIndex
-        : null;
+    let replaceBatchIndex: number | null = null;
+    if (body.replaceBatchIndex !== undefined && body.replaceBatchIndex !== null) {
+      if (
+        typeof body.replaceBatchIndex !== 'number' ||
+        !Number.isInteger(body.replaceBatchIndex) ||
+        body.replaceBatchIndex < 0
+      ) {
+        res.status(400).json({ error: 'replaceBatchIndex must be a non-negative integer.' });
+        return;
+      }
+      replaceBatchIndex = body.replaceBatchIndex;
+    }
+    const rawOperationId =
+      body.operationId !== undefined ? body.operationId : req.header('idempotency-key');
+    let operationId: string | null = null;
+    if (rawOperationId !== undefined && rawOperationId !== null) {
+      if (typeof rawOperationId !== 'string') {
+        res.status(400).json({ error: 'operationId must be a string.' });
+        return;
+      }
+      const trimmedOp = rawOperationId.trim();
+      if (!trimmedOp) {
+        res.status(400).json({ error: 'operationId must not be empty when provided.' });
+        return;
+      }
+      if (trimmedOp.length > 128) {
+        res.status(400).json({ error: 'operationId must be 128 characters or fewer.' });
+        return;
+      }
+      operationId = trimmedOp;
+    }
     try {
       const items = await resolveStorage(req).createContentCalendarItems(
         brandId,
         calendarId,
         body.items as CreateContentCalendarItemInput[],
         replaceBatchIndex,
+        operationId,
       );
       res.status(201).json({ items });
     } catch (err) {
@@ -779,6 +925,13 @@ export function createApiApp(options?: CreateApiAppOptions) {
     if (typeof req.body !== 'object' || req.body === null || Array.isArray(req.body)) {
       res.status(400).json({ error: 'Request body must be a JSON object.' });
       return;
+    }
+    const calendarIdPatch = (req.body as { calendarId?: unknown }).calendarId;
+    if (calendarIdPatch !== undefined) {
+      if (typeof calendarIdPatch !== 'string' || !isValidBrandId(calendarIdPatch)) {
+        res.status(400).json({ error: 'Invalid target calendar ID format.' });
+        return;
+      }
     }
     try {
       const item = await resolveStorage(req).updateContentCalendarItem(
@@ -961,12 +1114,149 @@ export function createApiApp(options?: CreateApiAppOptions) {
     }
   });
 
+  const handleVoiceTranscribe = async (req: Request, res: Response, routeBrandId?: string) => {
+    const requestId = crypto.randomUUID();
+
+    let verifiedBrandName: string | undefined;
+    let verifiedBrandIndustry: string | undefined;
+    let verifiedBrandId: string | undefined;
+
+    if (routeBrandId !== undefined) {
+      const normalizedBrandId = routeBrandId.trim();
+      if (!isValidBrandId(normalizedBrandId)) {
+        res.status(400).json({ error: 'Invalid brand ID.', requestId });
+        return;
+      }
+
+      if (
+        typeof req.body === 'object' &&
+        req.body !== null &&
+        !Array.isArray(req.body) &&
+        typeof (req.body as { brandId?: unknown }).brandId === 'string' &&
+        (req.body as { brandId: string }).brandId.trim() &&
+        (req.body as { brandId: string }).brandId.trim() !== normalizedBrandId
+      ) {
+        res.status(400).json({
+          error: 'Request brandId does not match route brand scope.',
+          requestId,
+        });
+        return;
+      }
+
+      try {
+        const brand = await resolveStorage(req).getBrand(normalizedBrandId, false);
+        if (!brand) {
+          res.status(404).json({ error: 'Brand not found.', requestId });
+          return;
+        }
+        verifiedBrandId = brand.id;
+        verifiedBrandName = brand.brandName;
+        verifiedBrandIndustry = brand.industry;
+      } catch (err) {
+        handleModuleError(
+          res,
+          err,
+          'Failed to verify brand access for voice transcription.',
+          'POST /api/brands/:id/voice/transcribe',
+        );
+        return;
+      }
+    }
+
+    const validation = validateVoiceTranscribeBody(req.body);
+    if (validation.error || !validation.data) {
+      res.status(validation.statusCode ?? 400).json({
+        error: validation.error ?? 'Invalid voice transcription request.',
+        requestId,
+      });
+      return;
+    }
+
+    // Enforce verified server-side brand metadata when scoped to a brand (never trust spoofed brand context)
+    const enrichedInput = verifiedBrandId
+      ? {
+          ...validation.data,
+          fieldContext: {
+            ...validation.data.fieldContext,
+            brandName: verifiedBrandName,
+            brandIndustry: verifiedBrandIndustry,
+          },
+        }
+      : validation.data;
+
+    try {
+      const result = await transcribeVoice(enrichedInput, {
+        requestId,
+        brandId: verifiedBrandId,
+        stage: 'voice-transcribe',
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GeminiVoiceValidationError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          errorCategory: err.errorCategory,
+          requestId,
+        });
+        return;
+      }
+      if (err instanceof GeminiConfigError) {
+        sendGatewaySafeError(res, err.statusCode, err.message, {
+          errorCategory: err.errorCategory,
+          requestId,
+        });
+        return;
+      }
+      if (err instanceof GeminiTimeoutError) {
+        sendGatewaySafeError(res, err.statusCode, err.message, {
+          errorCategory: err.errorCategory,
+          requestId,
+        });
+        return;
+      }
+      if (err instanceof GeminiProviderError) {
+        sendGatewaySafeError(res, err.statusCode, err.message, {
+          errorCategory: err.errorCategory,
+          requestId,
+          retryAfterSeconds: err.retryAfterSeconds,
+        });
+        return;
+      }
+      logSanitizedApiError(
+        routeBrandId ? 'POST /api/brands/:id/voice/transcribe' : 'POST /api/voice/transcribe',
+        err,
+        requestId,
+      );
+      sendGatewaySafeError(res, 502, 'Voice transcription failed. Please try again.', {
+        errorCategory: 'provider_unavailable',
+        requestId,
+      });
+    }
+  };
+
+  app.post('/api/voice/transcribe', async (req, res) => {
+    await handleVoiceTranscribe(req, res);
+  });
+
+  app.post('/api/brands/:id/voice/transcribe', async (req, res) => {
+    await handleVoiceTranscribe(req, res, req.params.id);
+  });
+
   app.put('/api/profile', async (req, res) => {
+    if (
+      req.body !== undefined &&
+      (typeof req.body !== 'object' || req.body === null || Array.isArray(req.body))
+    ) {
+      res.status(400).json({ error: 'Request body must be a JSON object.' });
+      return;
+    }
     try {
       const patch = (req.body ?? {}) as Partial<UserProfile>;
       const profile = await resolveStorage(req).updateProfile(patch);
       res.json({ profile });
-    } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update profile.' }); }
+    } catch (err) {
+      handleInternalApiError(res, err, 'PUT /api/profile', 'Failed to update profile.');
+    }
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -979,6 +1269,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
       res.status(400).json({ error: 'Invalid JSON request body.' });
       return;
     }
+    logSanitizedApiError('express_error_middleware', err);
     res.status(500).json({ error: 'Unexpected server error.' });
   });
 

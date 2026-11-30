@@ -136,6 +136,81 @@ export class ContentAssetValidationError extends Error {
   }
 }
 
+export class SupabaseHttpError extends Error {
+  readonly status: number;
+  readonly pgCode?: string;
+  readonly pgMessage?: string;
+
+  constructor(status: number, _rawBody: string, pgCode?: string, pgMessage?: string) {
+    super(`Supabase request failed (${status})`);
+    this.name = 'SupabaseHttpError';
+    this.status = status;
+    this.pgCode = pgCode;
+    this.pgMessage = pgMessage;
+  }
+}
+
+function parseSupabaseErrorBody(rawBody: string): { pgCode?: string; pgMessage?: string } {
+  try {
+    const parsed = JSON.parse(rawBody) as { code?: unknown; message?: unknown };
+    return {
+      pgCode: typeof parsed.code === 'string' ? parsed.code : undefined,
+      pgMessage: typeof parsed.message === 'string' ? parsed.message : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function sanitizePgValidationMessage(message: string | undefined, fallback: string): string {
+  if (!message) return fallback;
+  const trimmed = message.trim();
+  if (!trimmed) return fallback;
+  if (
+    /\b(relation|column|constraint|violates|postgrest|pgrst|postgres|postgresql|supabase|sqlstate|syntax error|pg_catalog|schema|table|trigger|function|jwt|token)\b/i.test(
+      trimmed,
+    ) ||
+    /(?:\/[a-z0-9._-]+){2,}|[A-Z]:\\|\n\s+at\s+/i.test(trimmed)
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+const PG_VALIDATION_CODES = new Set(['23514', '22023', '22007', '22P02', 'P0001', '23505']);
+
+function mapSupabaseCalendarError(err: unknown, fallback: string): never {
+  if (err instanceof BrandAccessError || err instanceof CalendarValidationError) {
+    throw err;
+  }
+  if (err instanceof SupabaseHttpError) {
+    if (err.pgCode === 'P0002' || err.pgCode === '42501') {
+      throw new BrandAccessError('Brand not found or access denied.');
+    }
+    if ((err.pgCode && PG_VALIDATION_CODES.has(err.pgCode)) || err.status === 400) {
+      throw new CalendarValidationError(sanitizePgValidationMessage(err.pgMessage, fallback));
+    }
+    throw new Error(fallback);
+  }
+  throw new Error(fallback);
+}
+
+function mapSupabaseAssetError(err: unknown, fallback: string): never {
+  if (err instanceof BrandAccessError || err instanceof ContentAssetValidationError) {
+    throw err;
+  }
+  if (err instanceof SupabaseHttpError) {
+    if (err.pgCode === 'P0002' || err.pgCode === '42501') {
+      throw new BrandAccessError('Brand not found or access denied.');
+    }
+    if ((err.pgCode && PG_VALIDATION_CODES.has(err.pgCode)) || err.status === 400) {
+      throw new ContentAssetValidationError(sanitizePgValidationMessage(err.pgMessage, fallback));
+    }
+    throw new Error(fallback);
+  }
+  throw new Error(fallback);
+}
+
 export const CONTENT_ASSET_STATUSES: readonly ContentAssetStatus[] = [
   'draft',
   'in_progress',
@@ -348,9 +423,45 @@ export function isValidIsoDateString(value: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
+function assertDateWithinCalendarWindow(
+  scheduledDate: string,
+  startDate: string,
+  endDate: string,
+): void {
+  if (scheduledDate < startDate || scheduledDate > endDate) {
+    throw new CalendarValidationError(
+      `Scheduled date (${scheduledDate}) must fall within calendar window (${startDate} to ${endDate}).`,
+    );
+  }
+}
+
+function normalizeBatchIndexValue(value: unknown, fieldName: string): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new CalendarValidationError(`${fieldName} must be a non-negative integer.`);
+  }
+  return value;
+}
+
+function normalizeOperationId(operationId?: string | null): string | null {
+  if (operationId === undefined || operationId === null) return null;
+  if (typeof operationId !== 'string') {
+    throw new CalendarValidationError('operationId must be a string.');
+  }
+  const trimmed = operationId.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 128) {
+    throw new CalendarValidationError('operationId must be 128 characters or fewer.');
+  }
+  return trimmed;
+}
+
 function sanitizeCalendarItemInput(
   input: CreateContentCalendarItemInput,
 ): CreateContentCalendarItemInput {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new CalendarValidationError('Each calendar item must be a JSON object.');
+  }
   const scheduledDate = String(input.scheduledDate ?? '').trim();
   if (!isValidIsoDateString(scheduledDate)) {
     throw new CalendarValidationError('scheduledDate must be a valid YYYY-MM-DD date.');
@@ -371,6 +482,7 @@ function sanitizeCalendarItemInput(
   if (!isValidCalendarItemSource(source)) {
     throw new CalendarValidationError(`Invalid calendar item source: ${source}`);
   }
+  const batchIndex = normalizeBatchIndexValue(input.batchIndex, 'batchIndex');
   return {
     scheduledDate,
     suggestedTime: String(input.suggestedTime ?? '').trim(),
@@ -390,14 +502,51 @@ function sanitizeCalendarItemInput(
     relevantKpi: String(input.relevantKpi ?? '').trim(),
     productionNotes: String(input.productionNotes ?? '').trim(),
     workflowStatus,
-    batchIndex: typeof input.batchIndex === 'number' && Number.isInteger(input.batchIndex)
-      ? input.batchIndex
-      : null,
+    batchIndex,
     source,
     sortOrder: typeof input.sortOrder === 'number' && Number.isFinite(input.sortOrder)
       ? Math.round(input.sortOrder)
       : 0,
   };
+}
+
+function validateCalendarBatchRequest(
+  items: CreateContentCalendarItemInput[],
+  calendarWindow: { startDate: string; endDate: string },
+  replaceBatchIndex?: number | null,
+): {
+  sanitized: CreateContentCalendarItemInput[];
+  normalizedReplaceBatchIndex: number | null;
+} {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new CalendarValidationError('items must be a non-empty array of calendar entries.');
+  }
+  if (items.length > 35) {
+    throw new CalendarValidationError('Batch cannot exceed 35 calendar entries at once.');
+  }
+  const normalizedReplaceBatchIndex = normalizeBatchIndexValue(
+    replaceBatchIndex,
+    'replaceBatchIndex',
+  );
+  const sanitized = items.map((item) => sanitizeCalendarItemInput(item));
+  for (const entry of sanitized) {
+    assertDateWithinCalendarWindow(
+      entry.scheduledDate,
+      calendarWindow.startDate,
+      calendarWindow.endDate,
+    );
+    if (
+      normalizedReplaceBatchIndex !== null &&
+      entry.batchIndex !== null &&
+      entry.batchIndex !== undefined &&
+      entry.batchIndex !== normalizedReplaceBatchIndex
+    ) {
+      throw new CalendarValidationError(
+        `Replacement item batchIndex (${entry.batchIndex}) must match replaceBatchIndex (${normalizedReplaceBatchIndex}).`,
+      );
+    }
+  }
+  return { sanitized, normalizedReplaceBatchIndex };
 }
 
 function deriveContentCalendarModuleStatus(
@@ -524,6 +673,7 @@ export interface StorageRepository {
     calendarId: string,
     items: CreateContentCalendarItemInput[],
     replaceBatchIndex?: number | null,
+    operationId?: string | null,
   ): Promise<ContentCalendarItem[]>;
   createContentCalendarItem(
     brandId: string,
@@ -567,6 +717,10 @@ interface LocalDatabaseFile {
   brandModules: BrandStrategyModule[];
   contentCalendars: ContentCalendar[];
   contentCalendarItems: ContentCalendarItem[];
+  calendarBatchOperations?: Record<
+    string,
+    { userId: string; brandId: string; calendarId: string; itemIds: string[] }
+  >;
   contentAssets: ContentAsset[];
   contentAssetVersions: ContentAssetVersion[];
 }
@@ -601,6 +755,10 @@ export class LocalJsonStorageRepository implements StorageRepository {
         brandModules: Array.isArray(parsed.brandModules) ? parsed.brandModules : [],
         contentCalendars: Array.isArray(parsed.contentCalendars) ? parsed.contentCalendars : [],
         contentCalendarItems: Array.isArray(parsed.contentCalendarItems) ? parsed.contentCalendarItems : [],
+        calendarBatchOperations:
+          parsed.calendarBatchOperations && typeof parsed.calendarBatchOperations === 'object'
+            ? parsed.calendarBatchOperations
+            : {},
         contentAssets: Array.isArray(parsed.contentAssets) ? parsed.contentAssets : [],
         contentAssetVersions: Array.isArray(parsed.contentAssetVersions) ? parsed.contentAssetVersions : [],
       };
@@ -612,6 +770,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
         brandModules: [],
         contentCalendars: [],
         contentCalendarItems: [],
+        calendarBatchOperations: {},
         contentAssets: [],
         contentAssetVersions: [],
       };
@@ -656,7 +815,8 @@ export class LocalJsonStorageRepository implements StorageRepository {
 
   async listBrands(): Promise<Brand[]> {
     const db = await this.readDb();
-    return [...db.brands].sort(
+    const userBrands = db.brands.filter((b) => b.userId === this.userId);
+    return [...userBrands].sort(
       (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
     );
   }
@@ -664,7 +824,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
   async getBrand(id: string, trackAccess = false): Promise<Brand | null> {
     return this.runSerialized(async () => {
       const db = await this.readDb();
-      const index = db.brands.findIndex((b) => b.id === id);
+      const index = db.brands.findIndex((b) => b.id === id && b.userId === this.userId);
       if (index === -1) return null;
 
       if (trackAccess) {
@@ -747,7 +907,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
   async updateBrand(id: string, input: BrandFormInput): Promise<Brand | null> {
     return this.runSerialized(async () => {
       const db = await this.readDb();
-      const index = db.brands.findIndex((b) => b.id === id);
+      const index = db.brands.findIndex((b) => b.id === id && b.userId === this.userId);
       if (index === -1) return null;
 
       const clean = sanitizeInput(input);
@@ -797,6 +957,13 @@ export class LocalJsonStorageRepository implements StorageRepository {
       db.brandModules = db.brandModules.filter((m) => m.brandId !== id);
       db.contentCalendars = db.contentCalendars.filter((c) => c.brandId !== id);
       db.contentCalendarItems = db.contentCalendarItems.filter((item) => item.brandId !== id);
+      if (db.calendarBatchOperations) {
+        for (const [key, op] of Object.entries(db.calendarBatchOperations)) {
+          if (op.brandId === id) {
+            delete db.calendarBatchOperations[key];
+          }
+        }
+      }
       db.contentAssets = db.contentAssets.filter((a) => a.brandId !== id);
       db.contentAssetVersions = db.contentAssetVersions.filter((v) => v.brandId !== id);
       db.activities.unshift(
@@ -1060,7 +1227,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
         endDate,
         durationDays: Math.min(90, Math.max(1, Math.round(input.durationDays ?? 30))),
         status,
-        settings: JSON.parse(JSON.stringify(input.settings)),
+        settings: JSON.parse(JSON.stringify(input.settings ?? {})),
         upstreamSnapshot: input.upstreamSnapshot
           ? JSON.parse(JSON.stringify(input.upstreamSnapshot))
           : {},
@@ -1098,6 +1265,9 @@ export class LocalJsonStorageRepository implements StorageRepository {
     if (patch.status !== undefined && !isValidContentCalendarStatus(patch.status)) {
       throw new CalendarValidationError(`Invalid calendar status: ${patch.status}`);
     }
+    if (patch.name !== undefined && patch.name.trim().length < 2) {
+      throw new CalendarValidationError('Calendar name must be at least 2 characters.');
+    }
     if (patch.startDate !== undefined && !isValidIsoDateString(patch.startDate)) {
       throw new CalendarValidationError('startDate must be a valid YYYY-MM-DD date.');
     }
@@ -1119,10 +1289,25 @@ export class LocalJsonStorageRepository implements StorageRepository {
       if (nextEnd < nextStart) {
         throw new CalendarValidationError('endDate cannot be earlier than startDate.');
       }
+      if (nextStart !== existing.startDate || nextEnd !== existing.endDate) {
+        const outOfRangeItem = db.contentCalendarItems.find(
+          (item) =>
+            item.calendarId === calendarId &&
+            item.brandId === brandId &&
+            item.userId === this.userId &&
+            (item.scheduledDate < nextStart || item.scheduledDate > nextEnd),
+        );
+        if (outOfRangeItem) {
+          throw new CalendarValidationError(
+            `Cannot update calendar window (${nextStart} to ${nextEnd}) because existing calendar items fall outside the range.`,
+          );
+        }
+      }
+
       const now = new Date().toISOString();
       const updated: ContentCalendar = {
         ...existing,
-        name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+        name: patch.name !== undefined ? patch.name.trim() : existing.name,
         startDate: nextStart,
         endDate: nextEnd,
         durationDays:
@@ -1184,6 +1369,13 @@ export class LocalJsonStorageRepository implements StorageRepository {
       db.contentCalendarItems = db.contentCalendarItems.filter(
         (item) => !(item.calendarId === calendarId && item.brandId === brandId),
       );
+      if (db.calendarBatchOperations) {
+        for (const [key, op] of Object.entries(db.calendarBatchOperations)) {
+          if (op.calendarId === calendarId && op.brandId === brandId) {
+            delete db.calendarBatchOperations[key];
+          }
+        }
+      }
       const now = new Date().toISOString();
       this.syncLocalCalendarModuleStatus(db, brandIndex, now);
       db.activities.unshift(
@@ -1205,8 +1397,9 @@ export class LocalJsonStorageRepository implements StorageRepository {
     calendarId: string,
     items: CreateContentCalendarItemInput[],
     replaceBatchIndex?: number | null,
+    operationId?: string | null,
   ): Promise<ContentCalendarItem[]> {
-    const sanitized = items.map((item) => sanitizeCalendarItemInput(item));
+    const normalizedOpId = normalizeOperationId(operationId);
 
     return this.runSerialized(async () => {
       const db = await this.readDb();
@@ -1218,20 +1411,52 @@ export class LocalJsonStorageRepository implements StorageRepository {
         throw new CalendarValidationError('Content calendar not found for this brand.');
       }
 
-      if (typeof replaceBatchIndex === 'number' && Number.isInteger(replaceBatchIndex)) {
+      const calendar = db.contentCalendars[calendarIdx];
+      const { sanitized, normalizedReplaceBatchIndex } = validateCalendarBatchRequest(
+        items,
+        calendar,
+        replaceBatchIndex,
+      );
+
+      if (normalizedOpId && db.calendarBatchOperations) {
+        const opKey = `${this.userId}:${brandId}:${calendarId}:${normalizedOpId}`;
+        const existingOp = db.calendarBatchOperations[opKey];
+        if (existingOp) {
+          const idSet = new Set(existingOp.itemIds);
+          const existingItems = db.contentCalendarItems
+            .filter(
+              (item) =>
+                idSet.has(item.id) &&
+                item.calendarId === calendarId &&
+                item.brandId === brandId &&
+                item.userId === this.userId,
+            )
+            .sort(
+              (a, b) =>
+                a.scheduledDate.localeCompare(b.scheduledDate) ||
+                a.sortOrder - b.sortOrder ||
+                a.createdAt.localeCompare(b.createdAt),
+            );
+          if (existingItems.length > 0) {
+            return existingItems;
+          }
+        }
+      }
+
+      if (normalizedReplaceBatchIndex !== null) {
         db.contentCalendarItems = db.contentCalendarItems.filter(
           (item) =>
             !(
               item.calendarId === calendarId &&
               item.brandId === brandId &&
               item.userId === this.userId &&
-              item.batchIndex === replaceBatchIndex
+              item.batchIndex === normalizedReplaceBatchIndex
             ),
         );
       }
 
       const now = new Date().toISOString();
-      const created: ContentCalendarItem[] = sanitized.map((entry) => ({
+      const created: ContentCalendarItem[] = sanitized.map((entry, idx) => ({
         id: crypto.randomUUID(),
         userId: this.userId,
         brandId,
@@ -1254,18 +1479,27 @@ export class LocalJsonStorageRepository implements StorageRepository {
         relevantKpi: entry.relevantKpi ?? '',
         productionNotes: entry.productionNotes ?? '',
         workflowStatus: entry.workflowStatus ?? 'planned',
-        batchIndex: entry.batchIndex ?? null,
+        batchIndex: normalizedReplaceBatchIndex ?? entry.batchIndex ?? null,
         source: entry.source ?? 'ai_generated',
-        sortOrder: entry.sortOrder ?? 0,
+        sortOrder: entry.sortOrder ?? idx,
         createdAt: now,
         updatedAt: now,
       }));
 
       db.contentCalendarItems.push(...created);
       db.contentCalendars[calendarIdx] = {
-        ...db.contentCalendars[calendarIdx],
+        ...calendar,
         updatedAt: now,
       };
+      if (normalizedOpId) {
+        db.calendarBatchOperations = db.calendarBatchOperations ?? {};
+        db.calendarBatchOperations[`${this.userId}:${brandId}:${calendarId}:${normalizedOpId}`] = {
+          userId: this.userId,
+          brandId,
+          calendarId,
+          itemIds: created.map((item) => item.id),
+        };
+      }
       await this.writeDb(db);
       return created;
     });
@@ -1295,14 +1529,24 @@ export class LocalJsonStorageRepository implements StorageRepository {
     if (patch.source !== undefined && !isValidCalendarItemSource(patch.source)) {
       throw new CalendarValidationError(`Invalid source: ${patch.source}`);
     }
+    if (patch.title !== undefined && patch.title.trim().length < 2) {
+      throw new CalendarValidationError('title must be at least 2 characters.');
+    }
+    if (patch.platform !== undefined && !patch.platform.trim()) {
+      throw new CalendarValidationError('platform is required.');
+    }
+    const batchIndexPatch =
+      patch.batchIndex !== undefined
+        ? normalizeBatchIndexValue(patch.batchIndex, 'batchIndex')
+        : undefined;
 
     return this.runSerialized(async () => {
       const db = await this.readDb();
       this.requireOwnedBrand(db, brandId);
-      const calExists = db.contentCalendars.some(
+      const sourceCalendar = db.contentCalendars.find(
         (c) => c.id === calendarId && c.brandId === brandId && c.userId === this.userId,
       );
-      if (!calExists) return null;
+      if (!sourceCalendar) return null;
 
       const idx = db.contentCalendarItems.findIndex(
         (item) =>
@@ -1314,14 +1558,38 @@ export class LocalJsonStorageRepository implements StorageRepository {
       if (idx === -1) return null;
 
       const existing = db.contentCalendarItems[idx];
+      const targetCalendarId =
+        patch.calendarId !== undefined ? String(patch.calendarId).trim() : calendarId;
+      if (!targetCalendarId) {
+        throw new CalendarValidationError('Target calendarId cannot be empty.');
+      }
+      const targetCalendar =
+        targetCalendarId === calendarId
+          ? sourceCalendar
+          : db.contentCalendars.find(
+              (c) =>
+                c.id === targetCalendarId && c.brandId === brandId && c.userId === this.userId,
+            );
+      if (!targetCalendar) {
+        throw new CalendarValidationError('Target content calendar not found for this brand.');
+      }
+
+      const nextScheduledDate = patch.scheduledDate ?? existing.scheduledDate;
+      assertDateWithinCalendarWindow(
+        nextScheduledDate,
+        targetCalendar.startDate,
+        targetCalendar.endDate,
+      );
+
       const now = new Date().toISOString();
       const updated: ContentCalendarItem = {
         ...existing,
-        scheduledDate: patch.scheduledDate ?? existing.scheduledDate,
+        calendarId: targetCalendar.id,
+        scheduledDate: nextScheduledDate,
         suggestedTime:
           patch.suggestedTime !== undefined ? patch.suggestedTime.trim() : existing.suggestedTime,
-        platform: patch.platform !== undefined ? patch.platform.trim() || existing.platform : existing.platform,
-        title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
+        platform: patch.platform !== undefined ? patch.platform.trim() : existing.platform,
+        title: patch.title !== undefined ? patch.title.trim() : existing.title,
         contentPillar:
           patch.contentPillar !== undefined ? patch.contentPillar.trim() : existing.contentPillar,
         contentTheme:
@@ -1357,7 +1625,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
             ? patch.productionNotes.trim()
             : existing.productionNotes,
         workflowStatus: patch.workflowStatus ?? existing.workflowStatus,
-        batchIndex: patch.batchIndex !== undefined ? patch.batchIndex : existing.batchIndex,
+        batchIndex: batchIndexPatch !== undefined ? batchIndexPatch : existing.batchIndex,
         source:
           patch.source ??
           (existing.source === 'ai_generated' ? 'edited_ai' : existing.source),
@@ -1860,8 +2128,8 @@ export class LocalJsonStorageRepository implements StorageRepository {
   async listActivities(brandId?: string): Promise<ActivityEvent[]> {
     const db = await this.readDb();
     const list = brandId
-      ? db.activities.filter((a) => a.brandId === brandId)
-      : db.activities;
+      ? db.activities.filter((a) => a.brandId === brandId && a.userId === this.userId)
+      : db.activities.filter((a) => a.userId === this.userId);
     return list.slice(0, 20);
   }
 
@@ -2004,7 +2272,8 @@ export class SupabaseStorageRepository implements StorageRepository {
     });
     if (!res.ok) {
       const body = await res.text();
-      throw new Error(`Supabase request failed (${res.status}): ${body}`);
+      const { pgCode, pgMessage } = parseSupabaseErrorBody(body);
+      throw new SupabaseHttpError(res.status, body, pgCode, pgMessage);
     }
     if (res.status === 204) return undefined as T;
     const text = await res.text();
@@ -2478,7 +2747,7 @@ export class SupabaseStorageRepository implements StorageRepository {
         end_date: endDate,
         duration_days: Math.min(90, Math.max(1, Math.round(input.durationDays ?? 30))),
         status,
-        settings: input.settings,
+        settings: input.settings ?? {},
         upstream_snapshot: input.upstreamSnapshot ?? {},
         generation_state: input.generationState ?? null,
         prompt_id: input.promptId ?? null,
@@ -2511,11 +2780,41 @@ export class SupabaseStorageRepository implements StorageRepository {
     if (patch.status !== undefined && !isValidContentCalendarStatus(patch.status)) {
       throw new CalendarValidationError(`Invalid calendar status: ${patch.status}`);
     }
+    if (patch.name !== undefined && patch.name.trim().length < 2) {
+      throw new CalendarValidationError('Calendar name must be at least 2 characters.');
+    }
     if (patch.startDate !== undefined && !isValidIsoDateString(patch.startDate)) {
       throw new CalendarValidationError('startDate must be a valid YYYY-MM-DD date.');
     }
     if (patch.endDate !== undefined && !isValidIsoDateString(patch.endDate)) {
       throw new CalendarValidationError('endDate must be a valid YYYY-MM-DD date.');
+    }
+
+    const existingRows = await this.request<Record<string, unknown>[]>(
+      `content_calendars?id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=*`,
+    );
+    if (!existingRows[0]) return null;
+    const existing = this.mapSupabaseRowToCalendar(existingRows[0]);
+
+    const nextStart = patch.startDate ?? existing.startDate;
+    const nextEnd = patch.endDate ?? existing.endDate;
+    if (nextEnd < nextStart) {
+      throw new CalendarValidationError('endDate cannot be earlier than startDate.');
+    }
+
+    if (nextStart !== existing.startDate || nextEnd !== existing.endDate) {
+      const itemRows = await this.request<Record<string, unknown>[]>(
+        `content_calendar_items?calendar_id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=id,scheduled_date`,
+      );
+      const outOfRange = itemRows.find((r) => {
+        const d = String(r.scheduled_date ?? '');
+        return d < nextStart || d > nextEnd;
+      });
+      if (outOfRange) {
+        throw new CalendarValidationError(
+          `Cannot update calendar window (${nextStart} to ${nextEnd}) because existing calendar items fall outside the range.`,
+        );
+      }
     }
 
     const body: Record<string, unknown> = { updated_at: new Date().toISOString() };
@@ -2534,14 +2833,19 @@ export class SupabaseStorageRepository implements StorageRepository {
     if (patch.model !== undefined) body.model = patch.model;
     if (patch.generatedAt !== undefined) body.generated_at = patch.generatedAt;
 
-    const rows = await this.request<Record<string, unknown>[]>(
-      `content_calendars?id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
-      {
-        method: 'PATCH',
-        headers: { Prefer: 'return=representation' },
-        body: JSON.stringify(body),
-      },
-    );
+    let rows: Record<string, unknown>[];
+    try {
+      rows = await this.request<Record<string, unknown>[]>(
+        `content_calendars?id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: JSON.stringify(body),
+        },
+      );
+    } catch (err) {
+      mapSupabaseCalendarError(err, 'Failed to update content calendar.');
+    }
     if (!rows[0]) return null;
     const updated = this.mapSupabaseRowToCalendar(rows[0]);
     await this.syncSupabaseCalendarModuleStatus(brand, new Date().toISOString());
@@ -2565,60 +2869,68 @@ export class SupabaseStorageRepository implements StorageRepository {
     calendarId: string,
     items: CreateContentCalendarItemInput[],
     replaceBatchIndex?: number | null,
+    operationId?: string | null,
   ): Promise<ContentCalendarItem[]> {
+    const normalizedOpId = normalizeOperationId(operationId);
     await this.requireOwnedBrand(brandId);
     const calRows = await this.request<Record<string, unknown>[]>(
-      `content_calendars?id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=id`,
+      `content_calendars?id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=id,start_date,end_date`,
     );
     if (!calRows[0]) {
       throw new CalendarValidationError('Content calendar not found for this brand.');
     }
 
-    const sanitized = items.map((item) => sanitizeCalendarItemInput(item));
+    const { sanitized, normalizedReplaceBatchIndex } = validateCalendarBatchRequest(
+      items,
+      {
+        startDate: String(calRows[0].start_date ?? ''),
+        endDate: String(calRows[0].end_date ?? ''),
+      },
+      replaceBatchIndex,
+    );
 
-    if (typeof replaceBatchIndex === 'number' && Number.isInteger(replaceBatchIndex)) {
-      await this.request(
-        `content_calendar_items?calendar_id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&batch_index=eq.${replaceBatchIndex}`,
-        { method: 'DELETE' },
+    try {
+      const rows = await this.request<Record<string, unknown>[]>(
+        'rpc/replace_content_calendar_batch',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            p_brand_id: brandId,
+            p_calendar_id: calendarId,
+            p_items: sanitized.map((entry, idx) => ({
+              scheduled_date: entry.scheduledDate,
+              suggested_time: entry.suggestedTime ?? '',
+              platform: entry.platform,
+              title: entry.title,
+              content_pillar: entry.contentPillar,
+              content_theme: entry.contentTheme ?? '',
+              content_format: entry.contentFormat,
+              content_series: entry.contentSeries ?? '',
+              target_audience: entry.targetAudience,
+              audience_pain_point: entry.audiencePainPoint ?? '',
+              content_objective: entry.contentObjective,
+              related_marketing_objective: entry.relatedMarketingObjective ?? '',
+              core_message: entry.coreMessage,
+              suggested_angle: entry.suggestedAngle ?? '',
+              intended_cta: entry.intendedCta ?? '',
+              relevant_kpi: entry.relevantKpi ?? '',
+              production_notes: entry.productionNotes ?? '',
+              workflow_status: entry.workflowStatus ?? 'planned',
+              batch_index: normalizedReplaceBatchIndex ?? entry.batchIndex ?? null,
+              source: entry.source ?? 'ai_generated',
+              sort_order: entry.sortOrder ?? idx,
+            })),
+            p_replace_batch_index: normalizedReplaceBatchIndex,
+            p_operation_id: normalizedOpId,
+          }),
+        },
       );
+      return Array.isArray(rows)
+        ? rows.map((row) => this.mapSupabaseRowToCalendarItem(row))
+        : [];
+    } catch (err) {
+      mapSupabaseCalendarError(err, 'Failed to save calendar batch items.');
     }
-
-    if (sanitized.length === 0) return [];
-
-    const rows = await this.request<Record<string, unknown>[]>('content_calendar_items', {
-      method: 'POST',
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify(
-        sanitized.map((entry) => ({
-          user_id: this.userId,
-          brand_id: brandId,
-          calendar_id: calendarId,
-          scheduled_date: entry.scheduledDate,
-          suggested_time: entry.suggestedTime ?? '',
-          platform: entry.platform,
-          title: entry.title,
-          content_pillar: entry.contentPillar,
-          content_theme: entry.contentTheme ?? '',
-          content_format: entry.contentFormat,
-          content_series: entry.contentSeries ?? '',
-          target_audience: entry.targetAudience,
-          audience_pain_point: entry.audiencePainPoint ?? '',
-          content_objective: entry.contentObjective,
-          related_marketing_objective: entry.relatedMarketingObjective ?? '',
-          core_message: entry.coreMessage,
-          suggested_angle: entry.suggestedAngle ?? '',
-          intended_cta: entry.intendedCta ?? '',
-          relevant_kpi: entry.relevantKpi ?? '',
-          production_notes: entry.productionNotes ?? '',
-          workflow_status: entry.workflowStatus ?? 'planned',
-          batch_index: entry.batchIndex ?? null,
-          source: entry.source ?? 'ai_generated',
-          sort_order: entry.sortOrder ?? 0,
-        })),
-      ),
-    });
-
-    return rows.map((row) => this.mapSupabaseRowToCalendarItem(row));
   }
 
   async createContentCalendarItem(
@@ -2646,8 +2958,43 @@ export class SupabaseStorageRepository implements StorageRepository {
     if (patch.source !== undefined && !isValidCalendarItemSource(patch.source)) {
       throw new CalendarValidationError(`Invalid source: ${patch.source}`);
     }
+    if (patch.title !== undefined && patch.title.trim().length < 2) {
+      throw new CalendarValidationError('title must be at least 2 characters.');
+    }
+    if (patch.platform !== undefined && !patch.platform.trim()) {
+      throw new CalendarValidationError('platform is required.');
+    }
+    if (patch.batchIndex !== undefined) {
+      normalizeBatchIndexValue(patch.batchIndex, 'batchIndex');
+    }
+
+    const existingRows = await this.request<Record<string, unknown>[]>(
+      `content_calendar_items?id=eq.${encodeURIComponent(itemId)}&calendar_id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=*`,
+    );
+    if (!existingRows[0]) return null;
+
+    const targetCalendarId =
+      patch.calendarId !== undefined ? String(patch.calendarId).trim() : calendarId;
+    if (!targetCalendarId) {
+      throw new CalendarValidationError('Target calendarId cannot be empty.');
+    }
+
+    const targetCalRows = await this.request<Record<string, unknown>[]>(
+      `content_calendars?id=eq.${encodeURIComponent(targetCalendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=id,start_date,end_date`,
+    );
+    if (!targetCalRows[0]) {
+      throw new CalendarValidationError('Target content calendar not found for this brand.');
+    }
+
+    const nextScheduledDate = patch.scheduledDate ?? String(existingRows[0].scheduled_date ?? '');
+    assertDateWithinCalendarWindow(
+      nextScheduledDate,
+      String(targetCalRows[0].start_date ?? ''),
+      String(targetCalRows[0].end_date ?? ''),
+    );
 
     const body: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (patch.calendarId !== undefined) body.calendar_id = targetCalendarId;
     if (patch.scheduledDate !== undefined) body.scheduled_date = patch.scheduledDate;
     if (patch.suggestedTime !== undefined) body.suggested_time = patch.suggestedTime.trim();
     if (patch.platform !== undefined) body.platform = patch.platform.trim();
@@ -2676,16 +3023,20 @@ export class SupabaseStorageRepository implements StorageRepository {
     if (patch.source !== undefined) body.source = patch.source;
     if (patch.sortOrder !== undefined) body.sort_order = Math.round(patch.sortOrder);
 
-    const rows = await this.request<Record<string, unknown>[]>(
-      `content_calendar_items?id=eq.${encodeURIComponent(itemId)}&calendar_id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
-      {
-        method: 'PATCH',
-        headers: { Prefer: 'return=representation' },
-        body: JSON.stringify(body),
-      },
-    );
-    if (!rows[0]) return null;
-    return this.mapSupabaseRowToCalendarItem(rows[0]);
+    try {
+      const rows = await this.request<Record<string, unknown>[]>(
+        `content_calendar_items?id=eq.${encodeURIComponent(itemId)}&calendar_id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!rows[0]) return null;
+      return this.mapSupabaseRowToCalendarItem(rows[0]);
+    } catch (err) {
+      mapSupabaseCalendarError(err, 'Failed to update calendar entry.');
+    }
   }
 
   async deleteContentCalendarItem(
@@ -2703,29 +3054,6 @@ export class SupabaseStorageRepository implements StorageRepository {
       { method: 'DELETE' },
     );
     return true;
-  }
-
-  private async syncSupabaseContentStudioMetrics(brand: Brand, now: string): Promise<void> {
-    const assets = await this.listContentAssets(brand.id);
-    const { moduleStatus, contentPiecesCount, pendingApprovalsCount } =
-      deriveContentStudioMetrics(assets);
-    const nextStatuses: BrandModuleStatuses = {
-      ...defaultModuleStatuses(),
-      ...(brand.moduleStatuses ?? defaultModuleStatuses()),
-      contentStudio: moduleStatus,
-    };
-    await this.request(
-      `brands?id=eq.${encodeURIComponent(brand.id)}&user_id=eq.${encodeURIComponent(this.userId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({
-          module_statuses: nextStatuses,
-          content_pieces_count: contentPiecesCount,
-          pending_approvals_count: pendingApprovalsCount,
-          updated_at: now,
-        }),
-      },
-    );
   }
 
   private mapSupabaseRowToContentAsset(row: Record<string, unknown>): ContentAsset {
@@ -2851,11 +3179,21 @@ export class SupabaseStorageRepository implements StorageRepository {
     };
   }
 
+  private mapSupabaseContentAssetTxResult(
+    result: { asset?: Record<string, unknown>; versions?: Record<string, unknown>[] } | null,
+  ): ContentAssetWithVersions | null {
+    if (!result || !result.asset) return null;
+    const asset = this.mapSupabaseRowToContentAsset(result.asset);
+    const versions = Array.isArray(result.versions)
+      ? result.versions.map((v) => this.mapSupabaseRowToContentAssetVersion(v))
+      : [];
+    return { ...asset, versions };
+  }
+
   async createContentAsset(
     brandId: string,
     input: CreateContentAssetInput,
   ): Promise<ContentAssetWithVersions> {
-    const brand = await this.requireOwnedBrand(brandId);
     const title = String(input.title ?? '').trim();
     if (!title || title.length < 2) {
       throw new ContentAssetValidationError('Asset title must be at least 2 characters.');
@@ -2891,34 +3229,6 @@ export class SupabaseStorageRepository implements StorageRepository {
 
     const calendarId = input.calendarId ? String(input.calendarId).trim() : null;
     const calendarItemId = input.calendarItemId ? String(input.calendarItemId).trim() : null;
-
-    if (calendarId) {
-      const calRows = await this.request<Record<string, unknown>[]>(
-        `content_calendars?id=eq.${encodeURIComponent(calendarId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=id`,
-      );
-      if (!calRows[0]) {
-        throw new ContentAssetValidationError(
-          'Linked content calendar does not belong to this brand.',
-        );
-      }
-    }
-    if (calendarItemId) {
-      const itemRows = await this.request<Record<string, unknown>[]>(
-        `content_calendar_items?id=eq.${encodeURIComponent(calendarItemId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}&select=id,calendar_id`,
-      );
-      if (!itemRows[0]) {
-        throw new ContentAssetValidationError(
-          'Linked content calendar entry does not belong to this brand.',
-        );
-      }
-      if (calendarId && String(itemRows[0].calendar_id) !== calendarId) {
-        throw new ContentAssetValidationError(
-          'Linked calendar entry does not belong to the specified calendar.',
-        );
-      }
-    }
-
-    const now = new Date().toISOString();
     const formatLabel = String(input.formatLabel ?? '').trim();
     const toneOfVoice = String(input.toneOfVoice ?? '').trim();
     const contentObjective = String(input.contentObjective ?? '').trim();
@@ -2935,77 +3245,50 @@ export class SupabaseStorageRepository implements StorageRepository {
         targetAudience,
       );
 
-    const rows = await this.request<Record<string, unknown>[]>('content_assets', {
-      method: 'POST',
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify({
-        user_id: this.userId,
-        brand_id: brandId,
-        calendar_id: calendarId,
-        calendar_item_id: calendarItemId,
-        title,
-        platform,
-        format_category: formatCategory,
-        format_label: formatLabel,
-        content_pillar: String(input.contentPillar ?? '').trim(),
-        content_theme: String(input.contentTheme ?? '').trim(),
-        target_audience: targetAudience,
-        content_objective: contentObjective,
-        tone_of_voice: toneOfVoice,
-        content_length: contentLength,
-        scheduled_date: scheduledDate,
-        workflow_status: workflowStatus,
-        source,
-        current_version_number: 1,
-        approved_version_number: workflowStatus === 'approved' ? 1 : null,
-        approved_at: workflowStatus === 'approved' ? now : null,
-        published_at: workflowStatus === 'published' ? now : null,
-        body,
-        generation_options: generationOptions,
-        handoff_snapshot: input.handoffSnapshot ?? null,
-        prompt_id: input.promptId ?? null,
-        prompt_version: input.promptVersion ?? null,
-        model: input.model ?? null,
-        generated_at: input.generatedAt ?? null,
-      }),
-    });
-
-    const created = this.mapSupabaseRowToContentAsset(rows[0]);
-    const verRows = await this.request<Record<string, unknown>[]>('content_asset_versions', {
-      method: 'POST',
-      headers: { Prefer: 'return=representation' },
-      body: JSON.stringify({
-        user_id: this.userId,
-        brand_id: brandId,
-        asset_id: created.id,
-        version_number: 1,
-        title: created.title,
-        body: created.body,
-        change_summary: String(input.changeSummary ?? 'Initial draft created').trim(),
-        action_type: String(input.actionType ?? 'initial').trim(),
-        source: created.source,
-        prompt_id: created.promptId,
-        prompt_version: created.promptVersion,
-        model: created.model,
-      }),
-    });
-
-    await this.syncSupabaseContentStudioMetrics(brand, now);
-    await this.request('brand_activities', {
-      method: 'POST',
-      body: JSON.stringify({
-        user_id: this.userId,
-        brand_id: brand.id,
-        brand_name: brand.brandName,
-        type: 'module_updated',
-        description: `Created Content Studio asset "${created.title}" for ${brand.brandName}`,
-      }),
-    });
-
-    return {
-      ...created,
-      versions: verRows.map((v) => this.mapSupabaseRowToContentAssetVersion(v)),
-    };
+    try {
+      const rpcRes = await this.request<{
+        asset?: Record<string, unknown>;
+        versions?: Record<string, unknown>[];
+      } | null>('rpc/create_content_asset_tx', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_brand_id: brandId,
+          p_payload: {
+            calendar_id: calendarId,
+            calendar_item_id: calendarItemId,
+            title,
+            platform,
+            format_category: formatCategory,
+            format_label: formatLabel,
+            content_pillar: String(input.contentPillar ?? '').trim(),
+            content_theme: String(input.contentTheme ?? '').trim(),
+            target_audience: targetAudience,
+            content_objective: contentObjective,
+            tone_of_voice: toneOfVoice,
+            content_length: contentLength,
+            scheduled_date: scheduledDate,
+            workflow_status: workflowStatus,
+            source,
+            body,
+            generation_options: generationOptions,
+            handoff_snapshot: input.handoffSnapshot ?? null,
+            change_summary: String(input.changeSummary ?? 'Initial draft created').trim(),
+            action_type: String(input.actionType ?? 'initial').trim(),
+            prompt_id: input.promptId ?? null,
+            prompt_version: input.promptVersion ?? null,
+            model: input.model ?? null,
+            generated_at: input.generatedAt ?? null,
+          },
+        }),
+      });
+      const mapped = this.mapSupabaseContentAssetTxResult(rpcRes);
+      if (!mapped) {
+        throw new Error('Failed to create content asset.');
+      }
+      return mapped;
+    } catch (err) {
+      mapSupabaseAssetError(err, 'Failed to create content asset.');
+    }
   }
 
   async updateContentAsset(
@@ -3013,7 +3296,6 @@ export class SupabaseStorageRepository implements StorageRepository {
     assetId: string,
     patch: UpdateContentAssetInput,
   ): Promise<ContentAssetWithVersions | null> {
-    const brand = await this.requireOwnedBrand(brandId);
     if (patch.formatCategory !== undefined && !isValidContentAssetFormatCategory(patch.formatCategory)) {
       throw new ContentAssetValidationError(`Invalid formatCategory: ${patch.formatCategory}`);
     }
@@ -3034,120 +3316,55 @@ export class SupabaseStorageRepository implements StorageRepository {
     ) {
       throw new ContentAssetValidationError('scheduledDate must be a valid YYYY-MM-DD date.');
     }
-
-    const existingWithVersions = await this.getContentAsset(brandId, assetId);
-    if (!existingWithVersions) return null;
-
     const sanitizedBody = patch.body !== undefined ? sanitizeAssetBody(patch.body) : undefined;
-    const now = new Date().toISOString();
-    const isProtectedStatus =
-      existingWithVersions.workflowStatus === 'approved' ||
-      existingWithVersions.workflowStatus === 'published';
-    const shouldSnapshotVersion =
-      sanitizedBody !== undefined && (patch.createVersion === true || isProtectedStatus);
 
-    let nextVersionNumber = existingWithVersions.currentVersionNumber;
-    const nextTitle =
-      patch.title !== undefined
-        ? patch.title.trim() || existingWithVersions.title
-        : existingWithVersions.title;
-    const nextBody = sanitizedBody ?? existingWithVersions.body;
-    const nextSource: ContentAssetSource =
-      patch.source ??
-      (sanitizedBody !== undefined && existingWithVersions.source === 'ai_generated'
-        ? 'edited_ai'
-        : existingWithVersions.source);
-
-    if (shouldSnapshotVersion) {
-      const maxVer = existingWithVersions.versions.reduce(
-        (acc, v) => Math.max(acc, v.versionNumber),
-        0,
-      );
-      nextVersionNumber = Math.max(existingWithVersions.currentVersionNumber, maxVer) + 1;
-      await this.request('content_asset_versions', {
-        method: 'POST',
-        body: JSON.stringify({
-          user_id: this.userId,
-          brand_id: brandId,
-          asset_id: assetId,
-          version_number: nextVersionNumber,
-          title: nextTitle,
-          body: nextBody,
-          change_summary: String(
-            patch.changeSummary ??
-              (isProtectedStatus
-                ? 'Edited previously approved asset (preserved approved snapshot)'
-                : 'Saved new draft version'),
-          ).trim(),
-          action_type: String(patch.actionType ?? 'manual_edit').trim(),
-          source: nextSource,
-          prompt_id:
-            patch.promptId !== undefined ? patch.promptId : existingWithVersions.promptId,
-          prompt_version:
-            patch.promptVersion !== undefined
-              ? patch.promptVersion
-              : existingWithVersions.promptVersion,
-          model: patch.model !== undefined ? patch.model : existingWithVersions.model,
-        }),
-      });
-    }
-
-    const nextStatus: ContentAssetStatus =
-      patch.workflowStatus ??
-      (sanitizedBody !== undefined && isProtectedStatus
-        ? 'in_progress'
-        : existingWithVersions.workflowStatus);
-
-    const bodyPatch: Record<string, unknown> = {
-      updated_at: now,
-      title: nextTitle,
-      workflow_status: nextStatus,
-      source: nextSource,
-      current_version_number: nextVersionNumber,
-    };
-    if (patch.platform !== undefined) bodyPatch.platform = patch.platform.trim();
-    if (patch.formatCategory !== undefined) bodyPatch.format_category = patch.formatCategory;
-    if (patch.formatLabel !== undefined) bodyPatch.format_label = patch.formatLabel.trim();
-    if (patch.contentPillar !== undefined) bodyPatch.content_pillar = patch.contentPillar.trim();
-    if (patch.contentTheme !== undefined) bodyPatch.content_theme = patch.contentTheme.trim();
-    if (patch.targetAudience !== undefined) bodyPatch.target_audience = patch.targetAudience.trim();
+    const rpcPatch: Record<string, unknown> = {};
+    if (patch.title !== undefined) rpcPatch.title = patch.title.trim();
+    if (patch.platform !== undefined) rpcPatch.platform = patch.platform.trim();
+    if (patch.formatCategory !== undefined) rpcPatch.format_category = patch.formatCategory;
+    if (patch.formatLabel !== undefined) rpcPatch.format_label = patch.formatLabel.trim();
+    if (patch.contentPillar !== undefined) rpcPatch.content_pillar = patch.contentPillar.trim();
+    if (patch.contentTheme !== undefined) rpcPatch.content_theme = patch.contentTheme.trim();
+    if (patch.targetAudience !== undefined) rpcPatch.target_audience = patch.targetAudience.trim();
     if (patch.contentObjective !== undefined) {
-      bodyPatch.content_objective = patch.contentObjective.trim();
+      rpcPatch.content_objective = patch.contentObjective.trim();
     }
-    if (patch.toneOfVoice !== undefined) bodyPatch.tone_of_voice = patch.toneOfVoice.trim();
-    if (patch.contentLength !== undefined) bodyPatch.content_length = patch.contentLength;
+    if (patch.toneOfVoice !== undefined) rpcPatch.tone_of_voice = patch.toneOfVoice.trim();
+    if (patch.contentLength !== undefined) rpcPatch.content_length = patch.contentLength;
     if (patch.scheduledDate !== undefined) {
-      bodyPatch.scheduled_date =
+      rpcPatch.scheduled_date =
         patch.scheduledDate && patch.scheduledDate.trim() ? patch.scheduledDate.trim() : null;
     }
-    if (sanitizedBody !== undefined) bodyPatch.body = nextBody;
+    if (patch.workflowStatus !== undefined) rpcPatch.workflow_status = patch.workflowStatus;
+    if (patch.source !== undefined) rpcPatch.source = patch.source;
+    if (sanitizedBody !== undefined) rpcPatch.body = sanitizedBody;
     if (patch.generationOptions !== undefined) {
-      bodyPatch.generation_options = patch.generationOptions;
+      rpcPatch.generation_options = patch.generationOptions;
     }
-    if (patch.promptId !== undefined) bodyPatch.prompt_id = patch.promptId;
-    if (patch.promptVersion !== undefined) bodyPatch.prompt_version = patch.promptVersion;
-    if (patch.model !== undefined) bodyPatch.model = patch.model;
-    if (patch.generatedAt !== undefined) bodyPatch.generated_at = patch.generatedAt;
-    if (nextStatus === 'approved') {
-      bodyPatch.approved_version_number = nextVersionNumber;
-      if (existingWithVersions.workflowStatus !== 'approved') {
-        bodyPatch.approved_at = now;
-      }
-    }
-    if (nextStatus === 'published' && existingWithVersions.workflowStatus !== 'published') {
-      bodyPatch.published_at = now;
-    }
+    if (patch.promptId !== undefined) rpcPatch.prompt_id = patch.promptId;
+    if (patch.promptVersion !== undefined) rpcPatch.prompt_version = patch.promptVersion;
+    if (patch.model !== undefined) rpcPatch.model = patch.model;
+    if (patch.generatedAt !== undefined) rpcPatch.generated_at = patch.generatedAt;
+    if (patch.createVersion !== undefined) rpcPatch.create_version = patch.createVersion === true;
+    if (patch.changeSummary !== undefined) rpcPatch.change_summary = patch.changeSummary.trim();
+    if (patch.actionType !== undefined) rpcPatch.action_type = patch.actionType.trim();
 
-    await this.request(
-      `content_assets?id=eq.${encodeURIComponent(assetId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(bodyPatch),
-      },
-    );
-
-    await this.syncSupabaseContentStudioMetrics(brand, now);
-    return this.getContentAsset(brandId, assetId);
+    try {
+      const rpcRes = await this.request<{
+        asset?: Record<string, unknown>;
+        versions?: Record<string, unknown>[];
+      } | null>('rpc/update_content_asset_tx', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_brand_id: brandId,
+          p_asset_id: assetId,
+          p_patch: rpcPatch,
+        }),
+      });
+      return this.mapSupabaseContentAssetTxResult(rpcRes);
+    } catch (err) {
+      mapSupabaseAssetError(err, 'Failed to update content asset.');
+    }
   }
 
   async createContentAssetVersion(
@@ -3155,80 +3372,58 @@ export class SupabaseStorageRepository implements StorageRepository {
     assetId: string,
     input: CreateContentAssetVersionInput,
   ): Promise<ContentAssetWithVersions | null> {
-    const brand = await this.requireOwnedBrand(brandId);
     if (input.source !== undefined && !isValidContentAssetSource(input.source)) {
       throw new ContentAssetValidationError(`Invalid source: ${input.source}`);
     }
     if (input.workflowStatus !== undefined && !isValidContentAssetStatus(input.workflowStatus)) {
       throw new ContentAssetValidationError(`Invalid workflowStatus: ${input.workflowStatus}`);
     }
-    const existing = await this.getContentAsset(brandId, assetId);
-    if (!existing) return null;
-
     const body = sanitizeAssetBody(input.body);
-    const maxVer = existing.versions.reduce((acc, v) => Math.max(acc, v.versionNumber), 0);
-    const nextVersionNumber = Math.max(existing.currentVersionNumber, maxVer) + 1;
-    const now = new Date().toISOString();
-    const nextTitle = input.title?.trim() || existing.title;
-    const nextSource: ContentAssetSource = input.source ?? 'edited_ai';
-    const isProtectedStatus =
-      existing.workflowStatus === 'approved' || existing.workflowStatus === 'published';
-    const nextStatus: ContentAssetStatus =
-      input.workflowStatus ?? (isProtectedStatus ? 'in_progress' : existing.workflowStatus);
 
-    await this.request('content_asset_versions', {
-      method: 'POST',
-      body: JSON.stringify({
-        user_id: this.userId,
-        brand_id: brandId,
-        asset_id: assetId,
-        version_number: nextVersionNumber,
-        title: nextTitle,
-        body,
-        change_summary: String(input.changeSummary ?? `Version ${nextVersionNumber} saved`).trim(),
-        action_type: String(input.actionType ?? 'refinement').trim(),
-        source: nextSource,
-        prompt_id: input.promptId !== undefined ? input.promptId : existing.promptId,
-        prompt_version:
-          input.promptVersion !== undefined ? input.promptVersion : existing.promptVersion,
-        model: input.model !== undefined ? input.model : existing.model,
-      }),
-    });
+    const rpcInput: Record<string, unknown> = {
+      body,
+    };
+    if (input.title !== undefined) rpcInput.title = input.title.trim();
+    if (input.changeSummary !== undefined) rpcInput.change_summary = input.changeSummary.trim();
+    if (input.actionType !== undefined) rpcInput.action_type = input.actionType.trim();
+    if (input.source !== undefined) rpcInput.source = input.source;
+    if (input.workflowStatus !== undefined) rpcInput.workflow_status = input.workflowStatus;
+    if (input.promptId !== undefined) rpcInput.prompt_id = input.promptId;
+    if (input.promptVersion !== undefined) rpcInput.prompt_version = input.promptVersion;
+    if (input.model !== undefined) rpcInput.model = input.model;
+    if (input.generatedAt !== undefined) rpcInput.generated_at = input.generatedAt;
 
-    await this.request(
-      `content_assets?id=eq.${encodeURIComponent(assetId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
-      {
-        method: 'PATCH',
+    try {
+      const rpcRes = await this.request<{
+        asset?: Record<string, unknown>;
+        versions?: Record<string, unknown>[];
+      } | null>('rpc/create_content_asset_version_tx', {
+        method: 'POST',
         body: JSON.stringify({
-          title: nextTitle,
-          body,
-          source: nextSource,
-          workflow_status: nextStatus,
-          current_version_number: nextVersionNumber,
-          prompt_id: input.promptId !== undefined ? input.promptId : existing.promptId,
-          prompt_version:
-            input.promptVersion !== undefined ? input.promptVersion : existing.promptVersion,
-          model: input.model !== undefined ? input.model : existing.model,
-          generated_at: input.generatedAt !== undefined ? input.generatedAt : existing.generatedAt,
-          updated_at: now,
+          p_brand_id: brandId,
+          p_asset_id: assetId,
+          p_input: rpcInput,
         }),
-      },
-    );
-
-    await this.syncSupabaseContentStudioMetrics(brand, now);
-    return this.getContentAsset(brandId, assetId);
+      });
+      return this.mapSupabaseContentAssetTxResult(rpcRes);
+    } catch (err) {
+      mapSupabaseAssetError(err, 'Failed to create content asset version.');
+    }
   }
 
   async deleteContentAsset(brandId: string, assetId: string): Promise<boolean> {
-    const brand = await this.requireOwnedBrand(brandId);
-    const existing = await this.getContentAsset(brandId, assetId);
-    if (!existing) return false;
-    await this.request(
-      `content_assets?id=eq.${encodeURIComponent(assetId)}&brand_id=eq.${encodeURIComponent(brandId)}&user_id=eq.${encodeURIComponent(this.userId)}`,
-      { method: 'DELETE' },
-    );
-    await this.syncSupabaseContentStudioMetrics(brand, new Date().toISOString());
-    return true;
+    try {
+      const deleted = await this.request<boolean>('rpc/delete_content_asset_tx', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_brand_id: brandId,
+          p_asset_id: assetId,
+        }),
+      });
+      return deleted === true;
+    } catch (err) {
+      mapSupabaseAssetError(err, 'Failed to delete content asset.');
+    }
   }
 
   async listActivities(brandId?: string): Promise<ActivityEvent[]> {
@@ -3333,7 +3528,7 @@ export function getEnvironmentStorageStatus(
       {
         key: 'GEMINI_API_KEY',
         configured: hasGemini,
-        purpose: 'Server-side Gemini API key for Phase 2+ AI strategy generation',
+        purpose: 'Server-side Gemini API key for AI strategy and content generation',
       },
     ],
   };

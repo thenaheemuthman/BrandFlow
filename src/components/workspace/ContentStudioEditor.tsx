@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -27,10 +27,21 @@ import type {
 import {
   CONTENT_ASSET_STATUSES,
   CONTENT_STUDIO_REFINEMENT_ACTIONS,
+  computeStudioAdaptationTargetPlatform,
   formatAssetAsPlainText,
   getFormatCategoryLabel,
   requiresVersionSnapshotOnBodyEdit,
+  resetStudioEditorRefinementState,
 } from '../../utils/contentStudioLogic';
+import {
+  buildContentStudioCopySnapshot,
+  buildContentStudioRefineSnapshot,
+  createBaselineSnapshot,
+  isSnapshotDirty,
+  reconcileAsyncSaveResult,
+  type ContentStudioCopyDraftSnapshot,
+} from '../../utils/unsavedChanges';
+import { VoiceTextarea, VoiceTextInput } from '../voice';
 
 interface ContentStudioEditorProps {
   asset: ContentAssetWithVersions;
@@ -43,7 +54,7 @@ interface ContentStudioEditorProps {
     title: string,
     body: ContentAssetBody,
     options?: { createVersion?: boolean; changeSummary?: string },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onChangeStatus: (nextStatus: ContentAssetStatus) => Promise<void>;
   onRefineWithAi: (
     action: ContentStudioRefinementAction,
@@ -54,12 +65,22 @@ interface ContentStudioEditorProps {
       instructions?: string;
       selectedSectionText?: string;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onCancelRefine: () => void;
   onRestoreVersion: (version: ContentAssetVersion) => Promise<void>;
   onDuplicate: () => Promise<void>;
   onOpenCalendar?: () => void;
   onCopySuccess: (message: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRequestConfirmDiscard?: (
+    onDiscard: () => void,
+    options?: {
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+    },
+  ) => void;
 }
 
 const STATUS_STYLE_MAP: Record<ContentAssetStatus, string> = {
@@ -90,37 +111,213 @@ export function ContentStudioEditor({
   onDuplicate,
   onOpenCalendar,
   onCopySuccess,
+  onDirtyChange,
+  onRequestConfirmDiscard,
 }: ContentStudioEditorProps) {
   const [title, setTitle] = useState(asset.title);
   const [body, setBody] = useState<ContentAssetBody>(asset.body);
   const [hashtagsText, setHashtagsText] = useState(asset.body.hashtags.join(' '));
-  const [dirty, setDirty] = useState(false);
 
   // Refinement controls
   const [expandedRefineAction, setExpandedRefineAction] =
     useState<ContentStudioRefinementAction | null>(null);
-  const [targetPlatform, setTargetPlatform] = useState(
-    approvedPlatforms.find((p) => p.toLowerCase() !== asset.platform.toLowerCase()) ||
-      approvedPlatforms[0] ||
-      'LinkedIn',
+  const [targetPlatform, setTargetPlatform] = useState(() =>
+    computeStudioAdaptationTargetPlatform(asset.platform, approvedPlatforms),
   );
   const [targetTone, setTargetTone] = useState(asset.toneOfVoice || '');
   const [refineInstructions, setRefineInstructions] = useState('');
   const [selectedSectionText, setSelectedSectionText] = useState('');
+
+  const [copyBaseline, setCopyBaseline] = useState(() =>
+    createBaselineSnapshot(
+      buildContentStudioCopySnapshot({
+        title: asset.title,
+        body: asset.body,
+        hashtagsText: asset.body.hashtags.join(' '),
+      }),
+    ),
+  );
+  const [refineBaseline, setRefineBaseline] = useState(() =>
+    createBaselineSnapshot(
+      buildContentStudioRefineSnapshot({
+        targetPlatform: computeStudioAdaptationTargetPlatform(asset.platform, approvedPlatforms),
+        targetTone: asset.toneOfVoice || '',
+        refineInstructions: '',
+        selectedSectionText: '',
+      }),
+    ),
+  );
 
   // Version history panel
   const [showHistory, setShowHistory] = useState(false);
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  // Refs for async race protection without causing unnecessary re-renders/resets
+  const prevAssetIdRef = useRef(asset.id);
+  const copyRevisionRef = useRef(0);
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const bodyRef = useRef(body);
+  bodyRef.current = body;
+  const hashtagsTextRef = useRef(hashtagsText);
+  hashtagsTextRef.current = hashtagsText;
+  const copyBaselineRef = useRef(copyBaseline);
+  copyBaselineRef.current = copyBaseline;
+  const approvedPlatformsRef = useRef(approvedPlatforms);
+  approvedPlatformsRef.current = approvedPlatforms;
+  const pendingCopyResolutionRef = useRef<{
+    kind: 'save' | 'refine';
+    startRevision: number;
+    brandId: string;
+    assetId: string;
+  } | null>(null);
+
   useEffect(() => {
-    setTitle(asset.title);
-    setBody(asset.body);
-    setHashtagsText(asset.body.hashtags.join(' '));
-    setTargetTone(asset.toneOfVoice || '');
-    setDirty(false);
-    setPreviewVersionId(null);
-  }, [asset.id, asset.currentVersionNumber, asset.updatedAt]);
+    const serverCopy: ContentStudioCopyDraftSnapshot = {
+      title: asset.title,
+      body: asset.body,
+      hashtagsText: asset.body.hashtags.join(' '),
+    };
+
+    if (prevAssetIdRef.current !== asset.id) {
+      prevAssetIdRef.current = asset.id;
+      copyRevisionRef.current = 0;
+      pendingCopyResolutionRef.current = null;
+      setTitle(serverCopy.title);
+      setBody(serverCopy.body);
+      setHashtagsText(serverCopy.hashtagsText);
+      setCopyBaseline(createBaselineSnapshot(buildContentStudioCopySnapshot(serverCopy)));
+      setPreviewVersionId(null);
+
+      const nextRefine = resetStudioEditorRefinementState({
+        assetPlatform: asset.platform,
+        assetToneOfVoice: asset.toneOfVoice,
+        approvedPlatforms: approvedPlatformsRef.current,
+      });
+      setTargetPlatform(nextRefine.targetPlatform);
+      setExpandedRefineAction(nextRefine.expandedRefineAction);
+      setRefineInstructions(nextRefine.refineInstructions);
+      setSelectedSectionText(nextRefine.selectedSectionText);
+      setTargetTone(nextRefine.targetTone);
+      setRefineBaseline(
+        createBaselineSnapshot(
+          buildContentStudioRefineSnapshot({
+            targetPlatform: nextRefine.targetPlatform,
+            targetTone: nextRefine.targetTone,
+            refineInstructions: nextRefine.refineInstructions,
+            selectedSectionText: nextRefine.selectedSectionText,
+          }),
+        ),
+      );
+      return;
+    }
+
+    const pending = pendingCopyResolutionRef.current;
+    if (pending && pending.assetId === asset.id) {
+      pendingCopyResolutionRef.current = null;
+      const reconciliation = reconcileAsyncSaveResult<ContentStudioCopyDraftSnapshot>({
+        currentRevision: copyRevisionRef.current,
+        saveStartRevision: pending.startRevision,
+        currentBrandId: asset.brandId,
+        requestBrandId: pending.brandId,
+        currentState: {
+          title: titleRef.current,
+          body: bodyRef.current,
+          hashtagsText: hashtagsTextRef.current,
+        },
+        savedState: serverCopy,
+        buildSnapshotValue: buildContentStudioCopySnapshot,
+      });
+
+      if (reconciliation.nextSnapshot !== null) {
+        setCopyBaseline(reconciliation.nextSnapshot);
+      }
+      if (reconciliation.status === 'clean') {
+        setTitle(reconciliation.nextState.title);
+        setBody(reconciliation.nextState.body);
+        setHashtagsText(reconciliation.nextState.hashtagsText);
+        setPreviewVersionId(null);
+      }
+
+      if (pending.kind === 'refine') {
+        const nextRefine = resetStudioEditorRefinementState({
+          assetPlatform: asset.platform,
+          assetToneOfVoice: asset.toneOfVoice,
+          approvedPlatforms: approvedPlatformsRef.current,
+        });
+        setTargetPlatform(nextRefine.targetPlatform);
+        setExpandedRefineAction(nextRefine.expandedRefineAction);
+        setRefineInstructions(nextRefine.refineInstructions);
+        setSelectedSectionText(nextRefine.selectedSectionText);
+        setTargetTone(nextRefine.targetTone);
+        setRefineBaseline(
+          createBaselineSnapshot(
+            buildContentStudioRefineSnapshot({
+              targetPlatform: nextRefine.targetPlatform,
+              targetTone: nextRefine.targetTone,
+              refineInstructions: nextRefine.refineInstructions,
+              selectedSectionText: nextRefine.selectedSectionText,
+            }),
+          ),
+        );
+      }
+      return;
+    }
+
+    // Asset updated externally (e.g., status change or restore version):
+    // preserve local unsaved copy edits if currently dirty.
+    const currentlyDirty = isSnapshotDirty(
+      buildContentStudioCopySnapshot({
+        title: titleRef.current,
+        body: bodyRef.current,
+        hashtagsText: hashtagsTextRef.current,
+      }),
+      copyBaselineRef.current,
+    );
+    if (!currentlyDirty) {
+      setTitle(serverCopy.title);
+      setBody(serverCopy.body);
+      setHashtagsText(serverCopy.hashtagsText);
+      setCopyBaseline(createBaselineSnapshot(buildContentStudioCopySnapshot(serverCopy)));
+      setPreviewVersionId(null);
+    }
+  }, [asset]);
+
+  const copyDirty = useMemo(
+    () =>
+      isSnapshotDirty(
+        buildContentStudioCopySnapshot({ title, body, hashtagsText }),
+        copyBaseline,
+      ),
+    [title, body, hashtagsText, copyBaseline],
+  );
+
+  const refineDirty = useMemo(
+    () =>
+      isSnapshotDirty(
+        buildContentStudioRefineSnapshot({
+          targetPlatform,
+          targetTone,
+          refineInstructions,
+          selectedSectionText,
+        }),
+        refineBaseline,
+      ),
+    [targetPlatform, targetTone, refineInstructions, selectedSectionText, refineBaseline],
+  );
+
+  const dirty = copyDirty || refineDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   const isProtected = requiresVersionSnapshotOnBodyEdit(asset.workflowStatus);
 
@@ -128,8 +325,8 @@ export function ContentStudioEditor({
     key: K,
     value: ContentAssetBody[K],
   ) => {
+    copyRevisionRef.current += 1;
     setBody((prev) => ({ ...prev, [key]: value }));
-    setDirty(true);
   };
 
   const buildCurrentBody = (): ContentAssetBody => {
@@ -145,12 +342,26 @@ export function ContentStudioEditor({
   };
 
   const handleSave = async (createVersion = false) => {
+    const saveStartRevision = copyRevisionRef.current;
+    pendingCopyResolutionRef.current = {
+      kind: 'save',
+      startRevision: saveStartRevision,
+      brandId: asset.brandId,
+      assetId: asset.id,
+    };
     const currentBody = buildCurrentBody();
-    await onSaveDraft(title.trim() || asset.title, currentBody, {
+    const ok = await onSaveDraft(title.trim() || asset.title, currentBody, {
       createVersion,
       changeSummary: createVersion ? 'Manual version snapshot saved' : undefined,
     });
-    setDirty(false);
+    if (!ok) {
+      if (
+        pendingCopyResolutionRef.current?.kind === 'save' &&
+        pendingCopyResolutionRef.current.startRevision === saveStartRevision
+      ) {
+        pendingCopyResolutionRef.current = null;
+      }
+    }
   };
 
   const handleTriggerRefine = async (action: ContentStudioRefinementAction) => {
@@ -163,15 +374,37 @@ export function ContentStudioEditor({
       return;
     }
     setExpandedRefineAction(null);
-    await onRefineWithAi(action, {
+    const startRevision = copyRevisionRef.current;
+    pendingCopyResolutionRef.current = {
+      kind: 'refine',
+      startRevision,
+      brandId: asset.brandId,
+      assetId: asset.id,
+    };
+    const ok = await onRefineWithAi(action, {
       title: title.trim() || asset.title,
       body: buildCurrentBody(),
     });
+    if (!ok) {
+      if (
+        pendingCopyResolutionRef.current?.kind === 'refine' &&
+        pendingCopyResolutionRef.current.startRevision === startRevision
+      ) {
+        pendingCopyResolutionRef.current = null;
+      }
+    }
   };
 
   const handleRunConfiguredRefine = async () => {
     if (!expandedRefineAction) return;
-    await onRefineWithAi(
+    const startRevision = copyRevisionRef.current;
+    pendingCopyResolutionRef.current = {
+      kind: 'refine',
+      startRevision,
+      brandId: asset.brandId,
+      assetId: asset.id,
+    };
+    const ok = await onRefineWithAi(
       expandedRefineAction,
       {
         title: title.trim() || asset.title,
@@ -185,9 +418,61 @@ export function ContentStudioEditor({
           expandedRefineAction === 'refine_section' ? selectedSectionText : undefined,
       },
     );
-    setExpandedRefineAction(null);
-    setRefineInstructions('');
-    setSelectedSectionText('');
+    if (!ok) {
+      if (
+        pendingCopyResolutionRef.current?.kind === 'refine' &&
+        pendingCopyResolutionRef.current.startRevision === startRevision
+      ) {
+        pendingCopyResolutionRef.current = null;
+      }
+    }
+  };
+
+  const handleAttemptDuplicate = () => {
+    if (saving || refining) return;
+    const run = () => {
+      onDirtyChange?.(false);
+      void onDuplicate();
+    };
+    if (!dirty || !onRequestConfirmDiscard) {
+      run();
+      return;
+    }
+    onRequestConfirmDiscard(run, {
+      title: 'Discard unsaved edits and duplicate asset?',
+      description:
+        'Duplicating creates a copy from the last saved version and opens the duplicate, discarding your unsaved edits.',
+      confirmLabel: 'Discard & Duplicate',
+    });
+  };
+
+  const handleAttemptRestoreVersion = (ver: ContentAssetVersion) => {
+    if (saving || refining) return;
+    const run = () => {
+      setCopyBaseline(
+        createBaselineSnapshot(
+          buildContentStudioCopySnapshot({
+            title: ver.title,
+            body: ver.body,
+            hashtagsText: ver.body.hashtags.join(' '),
+          }),
+        ),
+      );
+      setTitle(ver.title);
+      setBody(ver.body);
+      setHashtagsText(ver.body.hashtags.join(' '));
+      void onRestoreVersion(ver);
+    };
+    if (!copyDirty || !onRequestConfirmDiscard) {
+      run();
+      return;
+    }
+    onRequestConfirmDiscard(run, {
+      title: `Restore Version ${ver.versionNumber} and discard unsaved edits?`,
+      description:
+        'You have unsaved copy edits in the editor. Restoring an earlier version will replace your unsaved changes.',
+      confirmLabel: 'Discard & Restore Version',
+    });
   };
 
   const handleCopyPlainText = async () => {
@@ -346,7 +631,7 @@ export function ContentStudioEditor({
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{dirty ? 'Save Changes' : 'Save'}</span>
+              <span>{copyDirty ? 'Save Changes' : 'Save'}</span>
             </button>
 
             <button
@@ -425,7 +710,7 @@ export function ContentStudioEditor({
 
             <button
               type="button"
-              onClick={() => void onDuplicate()}
+              onClick={handleAttemptDuplicate}
               disabled={saving || refining}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
@@ -527,10 +812,12 @@ export function ContentStudioEditor({
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Adaptation Notes (optional)
                   </label>
-                  <input
-                    type="text"
+                  <VoiceTextInput
                     value={refineInstructions}
-                    onChange={(e) => setRefineInstructions(e.target.value)}
+                    onValueChange={setRefineInstructions}
+                    voiceLabel="Platform Adaptation Notes"
+                    voiceModule="Content Studio"
+                    voiceBrandId={asset.brandId}
                     placeholder="e.g., Convert into a concise 4-line founder post"
                     className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                   />
@@ -556,10 +843,12 @@ export function ContentStudioEditor({
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Additional Guidance (optional)
                   </label>
-                  <input
-                    type="text"
+                  <VoiceTextInput
                     value={refineInstructions}
-                    onChange={(e) => setRefineInstructions(e.target.value)}
+                    onValueChange={setRefineInstructions}
+                    voiceLabel="Tone Adjustment Guidance"
+                    voiceModule="Content Studio"
+                    voiceBrandId={asset.brandId}
                     placeholder="e.g., Keep sentences under 15 words"
                     className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                   />
@@ -573,10 +862,13 @@ export function ContentStudioEditor({
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Paste the Section or Paragraph to Refine
                   </label>
-                  <textarea
+                  <VoiceTextarea
                     rows={3}
                     value={selectedSectionText}
-                    onChange={(e) => setSelectedSectionText(e.target.value)}
+                    onValueChange={setSelectedSectionText}
+                    voiceLabel="Section to Refine"
+                    voiceModule="Content Studio"
+                    voiceBrandId={asset.brandId}
                     placeholder="Paste the specific hook, slide, scene, or paragraph you want improved..."
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                   />
@@ -585,10 +877,12 @@ export function ContentStudioEditor({
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     How should this section change?
                   </label>
-                  <input
-                    type="text"
+                  <VoiceTextInput
                     value={refineInstructions}
-                    onChange={(e) => setRefineInstructions(e.target.value)}
+                    onValueChange={setRefineInstructions}
+                    voiceLabel="Section Refinement Instructions"
+                    voiceModule="Content Studio"
+                    voiceBrandId={asset.brandId}
                     placeholder="e.g., Make the opening sharper and remove generic phrasing"
                     className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                   />
@@ -641,8 +935,8 @@ export function ContentStudioEditor({
                 type="text"
                 value={title}
                 onChange={(e) => {
+                  copyRevisionRef.current += 1;
                   setTitle(e.target.value);
-                  setDirty(true);
                 }}
                 className="w-full min-h-[42px] rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-base font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
               />
@@ -656,11 +950,14 @@ export function ContentStudioEditor({
               >
                 Opening Hook / Headline
               </label>
-              <textarea
+              <VoiceTextarea
                 id="studio-asset-hook"
                 rows={2}
                 value={body.hook}
-                onChange={(e) => updateBodyField('hook', e.target.value)}
+                onValueChange={(next) => updateBodyField('hook', next)}
+                voiceLabel="Opening Hook / Headline"
+                voiceModule="Content Studio"
+                voiceBrandId={asset.brandId}
                 placeholder="Write a scroll-stopping opening line..."
                 className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
               />
@@ -740,10 +1037,13 @@ export function ContentStudioEditor({
                           placeholder="Slide headline"
                           className="w-full min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
                         />
-                        <textarea
+                        <VoiceTextarea
                           rows={2}
                           value={slide.body}
-                          onChange={(e) => updateSlide(idx, { body: e.target.value })}
+                          onValueChange={(next) => updateSlide(idx, { body: next })}
+                          voiceLabel={`Carousel Slide ${slide.slideNumber} Body`}
+                          voiceModule="Content Studio"
+                          voiceBrandId={asset.brandId}
                           placeholder="Slide body copy"
                           className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                         />
@@ -819,10 +1119,13 @@ export function ContentStudioEditor({
                       placeholder="On-screen visual / B-roll / text overlay"
                       className="w-full min-h-[36px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 focus:border-blue-600 focus:outline-none"
                     />
-                    <textarea
+                    <VoiceTextarea
                       rows={2}
                       value={scene.dialogue}
-                      onChange={(e) => updateVideoScene(idx, { dialogue: e.target.value })}
+                      onValueChange={(next) => updateVideoScene(idx, { dialogue: next })}
+                      voiceLabel={`Video Scene ${scene.sceneNumber} Dialogue`}
+                      voiceModule="Content Studio"
+                      voiceBrandId={asset.brandId}
                       placeholder="Spoken script / voiceover line"
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
@@ -877,10 +1180,13 @@ export function ContentStudioEditor({
                         <span>Remove</span>
                       </button>
                     </div>
-                    <textarea
+                    <VoiceTextarea
                       rows={4}
                       value={sec.body}
-                      onChange={(e) => updateArticleSection(idx, { body: e.target.value })}
+                      onValueChange={(next) => updateArticleSection(idx, { body: next })}
+                      voiceLabel={sec.heading ? `Article Section: ${sec.heading}` : `Article Section ${idx + 1}`}
+                      voiceModule="Content Studio"
+                      voiceBrandId={asset.brandId}
                       placeholder="Section paragraphs..."
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 leading-relaxed focus:border-blue-600 focus:outline-none"
                     />
@@ -903,11 +1209,14 @@ export function ContentStudioEditor({
                       ? 'Article Introduction / Summary'
                       : 'Main Content Copy'}
               </label>
-              <textarea
+              <VoiceTextarea
                 id="studio-asset-main-copy"
                 rows={8}
                 value={body.mainCopy}
-                onChange={(e) => updateBodyField('mainCopy', e.target.value)}
+                onValueChange={(next) => updateBodyField('mainCopy', next)}
+                voiceLabel="Main Content Copy"
+                voiceModule="Content Studio"
+                voiceBrandId={asset.brandId}
                 placeholder="Write or refine your platform-ready content copy..."
                 className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 focus:border-blue-600 focus:outline-none"
               />
@@ -943,8 +1252,8 @@ export function ContentStudioEditor({
                   type="text"
                   value={hashtagsText}
                   onChange={(e) => {
+                    copyRevisionRef.current += 1;
                     setHashtagsText(e.target.value);
-                    setDirty(true);
                   }}
                   placeholder="#BrandStrategy #ContentMarketing"
                   className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
@@ -961,11 +1270,14 @@ export function ContentStudioEditor({
                 >
                   Visual / Creative Direction
                 </label>
-                <textarea
+                <VoiceTextarea
                   id="studio-asset-visual"
                   rows={2}
                   value={body.visualDirection}
-                  onChange={(e) => updateBodyField('visualDirection', e.target.value)}
+                  onValueChange={(next) => updateBodyField('visualDirection', next)}
+                  voiceLabel="Visual / Creative Direction"
+                  voiceModule="Content Studio"
+                  voiceBrandId={asset.brandId}
                   placeholder="Image, layout, or motion direction..."
                   className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                 />
@@ -977,11 +1289,14 @@ export function ContentStudioEditor({
                 >
                   Platform / Repurposing Notes
                 </label>
-                <textarea
+                <VoiceTextarea
                   id="studio-asset-adaptation"
                   rows={2}
                   value={body.adaptationNotes}
-                  onChange={(e) => updateBodyField('adaptationNotes', e.target.value)}
+                  onValueChange={(next) => updateBodyField('adaptationNotes', next)}
+                  voiceLabel="Platform / Repurposing Notes"
+                  voiceModule="Content Studio"
+                  voiceBrandId={asset.brandId}
                   placeholder="Optional channel-specific publishing notes..."
                   className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                 />
@@ -1073,7 +1388,7 @@ export function ContentStudioEditor({
                           <button
                             type="button"
                             disabled={saving || refining}
-                            onClick={() => void onRestoreVersion(ver)}
+                            onClick={() => handleAttemptRestoreVersion(ver)}
                             className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 disabled:opacity-50"
                           >
                             <RotateCcw className="h-3 w-3" strokeWidth={1.75} />

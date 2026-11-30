@@ -59,6 +59,18 @@ import {
   optimizeContentStudioPromptVariables,
   projectStudioSupplementalModule,
 } from './studioContextBudget.ts';
+import {
+  CUSTOMER_INTELLIGENCE_PROMPT_IDS,
+  CUSTOMER_INTELLIGENCE_PROMPT_TARGET_BUDGET,
+  compactBrandFoundationForPrompt,
+  compactBrandMessagingForPrompt,
+  compactPersonasForAudienceInterests,
+  isCustomerIntelligencePromptId,
+  optimizeAudienceInterestsVariables,
+  optimizeCustomerIntelligencePromptVariables,
+  optimizeCustomerPersonasOrMessagingVariables,
+  type CustomerIntelligencePromptId,
+} from './customerContextBudget.ts';
 
 export {
   MARKETING_STRATEGY_PROMPT_TARGET_BUDGET,
@@ -103,9 +115,35 @@ export {
   projectStudioSupplementalModule,
   type ContentStudioPromptId,
 } from './studioContextBudget.ts';
+export {
+  CUSTOMER_INTELLIGENCE_PROMPT_IDS,
+  CUSTOMER_INTELLIGENCE_PROMPT_TARGET_BUDGET,
+  compactBrandFoundationForPrompt,
+  compactBrandMessagingForPrompt,
+  compactPersonasForAudienceInterests,
+  isCustomerIntelligencePromptId,
+  optimizeAudienceInterestsVariables,
+  optimizeCustomerIntelligencePromptVariables,
+  optimizeCustomerPersonasOrMessagingVariables,
+  type CustomerIntelligencePromptId,
+} from './customerContextBudget.ts';
 
 export const ENGINE_MAX_PROMPT_LENGTH = 12_000;
 export const ENGINE_MAX_CONTEXT_LENGTH = 24_000;
+
+export const CANONICAL_STRATEGY_MODULE_ORDER = [
+  'brandFoundation',
+  'brandMessaging',
+  'customerIntelligence',
+  'marketingStrategy',
+  'contentStrategy',
+] as const satisfies readonly StrategyModuleKey[];
+
+const KNOWN_STRATEGY_MODULE_KEY_SET = new Set<string>(CANONICAL_STRATEGY_MODULE_ORDER);
+
+export function isKnownStrategyModuleKey(key: string): key is StrategyModuleKey {
+  return KNOWN_STRATEGY_MODULE_KEY_SET.has(key);
+}
 
 const BRAND_CONTEXT_STRING_FIELDS = [
   'brandName',
@@ -427,6 +465,9 @@ export function buildVerifiedBrandContext(
       );
     }
     if (mod.status === 'not_started') {
+      continue;
+    }
+    if (!isKnownStrategyModuleKey(mod.moduleKey)) {
       continue;
     }
 
@@ -857,6 +898,125 @@ const MARKETING_STRATEGY_SUPPLEMENTAL_FACT_EXCLUSIONS: Record<string, ReadonlySe
   ]),
 };
 
+/**
+ * Explicit prompt-scoped upstream dependency allowlist.
+ * Downstream or unrecognized strategy modules NEVER enter earlier-stage prompts
+ * during backward navigation / regeneration.
+ */
+export const PROMPT_UPSTREAM_MODULE_DEPENDENCIES: Readonly<
+  Record<string, readonly StrategyModuleKey[]>
+> = Object.freeze({
+  brand_foundation_core_values_discovery: [],
+  brand_foundation_core_values_refinement: [],
+  brand_foundation_synthesis: [],
+
+  brand_messaging_options: ['brandFoundation'],
+  brand_messaging_framework: ['brandFoundation'],
+
+  customer_personas_synthesis: ['brandFoundation', 'brandMessaging'],
+  customer_audience_interests: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+  ],
+
+  marketing_strategy_goals_objectives: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+  ],
+  marketing_strategy_channels_tactics: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+  ],
+  marketing_strategy_kpis: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+  ],
+  marketing_strategy_roadmap: [
+    'brandFoundation',
+    'brandMessaging',
+    'marketingStrategy',
+  ],
+
+  content_strategy_objectives: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_strategy_pillars: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_strategy_themes: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_strategy_formats: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_strategy_distribution: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_strategy_governance: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+
+  content_calendar_weekly_batch: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_studio_generate_asset: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+  content_studio_refine_asset: [
+    'brandFoundation',
+    'brandMessaging',
+    'customerIntelligence',
+    'marketingStrategy',
+    'contentStrategy',
+  ],
+});
+
+export function getAllowedUpstreamModulesForPrompt(
+  promptId: string,
+): ReadonlySet<StrategyModuleKey> {
+  const allowed = PROMPT_UPSTREAM_MODULE_DEPENDENCIES[promptId] ?? [];
+  return new Set<StrategyModuleKey>(allowed);
+}
+
 export function buildApprovedContextPayload(
   verifiedContext: VerifiedBrandContext,
   definition?: PromptDefinition,
@@ -876,9 +1036,10 @@ export function buildApprovedContextPayload(
   const embeddedVars = extractTemplateVariableNames(definition.userPromptTemplate);
   const promptId = definition.promptId;
   const excludedFacts = MARKETING_STRATEGY_SUPPLEMENTAL_FACT_EXCLUSIONS[promptId];
+  const allowedUpstreamModules = getAllowedUpstreamModulesForPrompt(promptId);
 
-  // Only include facts and approved modules not already interpolated into userPromptTemplate
-  // to avoid duplicating large JSON payloads in Gemini requests.
+  // Only include facts and allowed upstream modules not already interpolated into
+  // userPromptTemplate to prevent duplicating payloads or leaking downstream modules.
   const supplementalFacts: Record<string, string> = {};
   for (const [key, value] of Object.entries(verifiedContext.suppliedFacts)) {
     if (embeddedVars.has(key)) continue;
@@ -887,9 +1048,12 @@ export function buildApprovedContextPayload(
   }
 
   const supplementalModules: Record<string, unknown> = {};
-  for (const [moduleKey, mod] of Object.entries(verifiedContext.approvedStrategyModules)) {
+  for (const moduleKey of CANONICAL_STRATEGY_MODULE_ORDER) {
+    if (!allowedUpstreamModules.has(moduleKey)) continue;
+    const mod = verifiedContext.approvedStrategyModules[moduleKey];
     if (!mod) continue;
-    const templateVars = MODULE_TEMPLATE_VARIABLES[moduleKey as StrategyModuleKey] ?? [];
+
+    const templateVars = MODULE_TEMPLATE_VARIABLES[moduleKey] ?? [];
     const alreadyEmbedded = templateVars.some((varName) => embeddedVars.has(varName));
     if (alreadyEmbedded) continue;
 
@@ -909,8 +1073,6 @@ export function buildApprovedContextPayload(
       ) {
         const projected = projectExistingApprovedStrategyTitles(verifiedContext);
         if (Object.keys(projected).length > 0) supplementalModules[moduleKey] = projected;
-      } else {
-        supplementalModules[moduleKey] = mod;
       }
     } else if (promptId === 'marketing_strategy_kpis') {
       if (moduleKey === 'brandFoundation') {
@@ -922,8 +1084,6 @@ export function buildApprovedContextPayload(
       } else if (moduleKey === 'customerIntelligence') {
         const projected = projectCompactCustomerMeasurementCues(verifiedContext);
         if (Object.keys(projected).length > 0) supplementalModules[moduleKey] = projected;
-      } else {
-        supplementalModules[moduleKey] = mod;
       }
     } else if (promptId === 'marketing_strategy_roadmap') {
       if (moduleKey === 'brandFoundation') {
@@ -932,11 +1092,6 @@ export function buildApprovedContextPayload(
       } else if (moduleKey === 'brandMessaging') {
         const projected = projectCompactBrandMessaging(mod.content, { valuePropOnly: true });
         if (Object.keys(projected).length > 0) supplementalModules[moduleKey] = projected;
-      } else if (moduleKey === 'customerIntelligence') {
-        // Roadmap sequencing excludes lengthy persona/interest details to keep context focused.
-        continue;
-      } else {
-        supplementalModules[moduleKey] = mod;
       }
     } else if (isContentStrategyPromptId(promptId)) {
       const projected = projectContentStrategySupplementalModule(
@@ -957,9 +1112,9 @@ export function buildApprovedContextPayload(
       if (projected) {
         supplementalModules[moduleKey] = projected;
       }
-    } else {
-      supplementalModules[moduleKey] = mod;
     }
+    // Fail-closed: earlier-stage prompts (brandFoundation, brandMessaging,
+    // customerIntelligence) and unknown prompts receive zero unprojected modules.
   }
 
   const payload: Record<string, unknown> = {
@@ -1014,11 +1169,21 @@ export function compilePromptTemplate(
     .filter(Boolean)
     .join('\n');
 
+  const customerOptimizedVariables =
+    isCustomerIntelligencePromptId(definition.promptId) ||
+    definition.promptId === 'brand_messaging_framework'
+      ? optimizeCustomerIntelligencePromptVariables(
+          definition,
+          verifiedContext,
+          compiledSystemInstructions,
+          validation.resolvedVariables,
+        )
+      : validation.resolvedVariables;
   const marketingOptimizedVariables = optimizeMarketingStrategyPromptVariables(
     definition,
     verifiedContext,
     compiledSystemInstructions,
-    validation.resolvedVariables,
+    customerOptimizedVariables,
   );
   const contentOptimizedVariables = isContentStrategyPromptId(definition.promptId)
     ? optimizeContentStrategyPromptVariables(

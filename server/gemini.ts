@@ -3,11 +3,25 @@ import type {
   AiErrorCategory,
   AiGenerateResponse,
   AiResponseMimeType,
+  AllowedGeminiAudioModel,
   AllowedGeminiModel,
+  VoiceFieldContext,
+  VoiceTranscribeResponse,
 } from '../src/types/brand.ts';
+import {
+  DEFAULT_MAX_VOICE_AUDIO_BYTES,
+  DEFAULT_MAX_VOICE_DURATION_SECONDS,
+  MAX_VOICE_REFINEMENT_PROMPT_LENGTH,
+  VOICE_RAW_TRANSCRIPTION_INSTRUCTION,
+  VOICE_REFINEMENT_RESPONSE_SCHEMA,
+  buildVoiceRefinementPrompt,
+  isNoSpeechTranscript,
+  validateAudioPayloadMetadata,
+} from '../src/utils/voiceInputLogic.ts';
 
 export const DEFAULT_GEMINI_MODEL: AllowedGeminiModel = 'gemini-4-hydrogen';
 export const FALLBACK_GEMINI_MODEL: AllowedGeminiModel = 'gemini-3.1-flash-lite';
+export const DEFAULT_GEMINI_TRANSCRIBE_MODEL: AllowedGeminiAudioModel = 'gemini-3.5-transcribe';
 
 export const ALLOWED_GEMINI_MODELS: readonly AllowedGeminiModel[] = [
   'gemini-4-hydrogen',
@@ -20,6 +34,9 @@ export const ALLOWED_RESPONSE_MIME_TYPES: readonly AiResponseMimeType[] = [
 ];
 
 export const AI_REQUEST_BODY_LIMIT = '64kb';
+export const VOICE_REQUEST_BODY_LIMIT = '4.5mb';
+export const MAX_VOICE_AUDIO_BYTES = DEFAULT_MAX_VOICE_AUDIO_BYTES;
+export const MAX_VOICE_DURATION_SECONDS = DEFAULT_MAX_VOICE_DURATION_SECONDS;
 export const MAX_PROMPT_LENGTH = 12_000;
 export const MAX_CONTEXT_LENGTH = 24_000;
 export const MAX_RESPONSE_SCHEMA_LENGTH = 16_000;
@@ -41,11 +58,25 @@ export interface ValidatedAiGenerateInput {
   responseSchema?: Record<string, unknown>;
 }
 
+export interface ValidatedVoiceTranscribeInput {
+  audioBase64: string;
+  mimeType: string;
+  audioBytes: number;
+  durationSeconds: number;
+  fieldContext?: VoiceFieldContext;
+}
+
+export type GeminiContentPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
+export type GeminiContentsPayload = string | { parts: GeminiContentPart[] };
+
 export interface GeminiClientLike {
   models: {
     generateContent(params: {
       model: string;
-      contents: string;
+      contents: GeminiContentsPayload;
       config?: {
         abortSignal?: AbortSignal;
         responseMimeType?: string;
@@ -69,6 +100,22 @@ export type GeminiGenerateFn = (
   input: ValidatedAiGenerateInput,
   diagnostics?: GeminiDiagnosticContext,
 ) => Promise<AiGenerateResponse>;
+
+export type GeminiVoiceTranscribeFn = (
+  input: ValidatedVoiceTranscribeInput,
+  diagnostics?: GeminiDiagnosticContext,
+) => Promise<VoiceTranscribeResponse>;
+
+export class GeminiVoiceValidationError extends Error {
+  readonly statusCode: number;
+  readonly errorCategory: AiErrorCategory = 'invalid_ai_response';
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'GeminiVoiceValidationError';
+    this.statusCode = statusCode;
+  }
+}
 
 export class GeminiConfigError extends Error {
   readonly statusCode = 503;
@@ -588,6 +635,7 @@ function defaultClientFactory(apiKey: string): GeminiClientLike {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: 'v1beta',
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -869,3 +917,457 @@ export async function generateGeminiContent(
 
   throw lastMappedError ?? new GeminiProviderError('AI generation failed due to an upstream provider error.', 502);
 }
+
+// ============================================================================
+// VOICE TRANSCRIPTION & INTELLIGENT REFINEMENT (CENTRALIZED GEMINI PIPELINE)
+// ============================================================================
+
+const BASE64_FORMAT_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function resolveVoiceMaxBytes(): number {
+  const raw = Number(process.env.VOICE_MAX_AUDIO_BYTES);
+  if (Number.isFinite(raw) && raw >= 64 * 1024 && raw <= 3.5 * 1024 * 1024) {
+    return Math.floor(raw);
+  }
+  return MAX_VOICE_AUDIO_BYTES;
+}
+
+function resolveVoiceMaxDurationSeconds(): number {
+  const raw = Number(process.env.VOICE_MAX_DURATION_SECONDS);
+  if (Number.isFinite(raw) && raw >= 15 && raw <= 300) {
+    return Math.floor(raw);
+  }
+  return MAX_VOICE_DURATION_SECONDS;
+}
+
+function sanitizeOptionalContextString(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, maxLen) : undefined;
+}
+
+export function validateVoiceTranscribeBody(
+  body: unknown,
+  limits?: { maxBytes?: number; maxDurationSeconds?: number },
+): { data?: ValidatedVoiceTranscribeInput; error?: string; statusCode?: number } {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { error: 'Request body must be a JSON object.', statusCode: 400 };
+  }
+
+  const raw = body as Record<string, unknown>;
+  if (typeof raw.audioBase64 !== 'string' || !raw.audioBase64.trim()) {
+    return { error: 'Audio recording data is required.', statusCode: 400 };
+  }
+
+  let audioBase64 = raw.audioBase64.trim();
+  let inferredMimeType = '';
+  const dataUrlMatch = audioBase64.match(/^data:([^;,]+)(?:;[^,]*)?;base64,(.+)$/i);
+  if (dataUrlMatch) {
+    inferredMimeType = dataUrlMatch[1].trim();
+    audioBase64 = dataUrlMatch[2].trim();
+  }
+  audioBase64 = audioBase64.replace(/\s+/g, '');
+
+  if (!audioBase64 || audioBase64.length % 4 !== 0 || !BASE64_FORMAT_REGEX.test(audioBase64)) {
+    return { error: 'Audio payload is malformed or corrupted.', statusCode: 400 };
+  }
+
+  const mimeTypeRaw =
+    typeof raw.mimeType === 'string' && raw.mimeType.trim()
+      ? raw.mimeType.trim()
+      : inferredMimeType;
+
+  const durationSeconds =
+    typeof raw.durationSeconds === 'number'
+      ? raw.durationSeconds
+      : Number(raw.durationSeconds);
+
+  const decodedBuffer = Buffer.from(audioBase64, 'base64');
+  const maxBytes = limits?.maxBytes ?? resolveVoiceMaxBytes();
+  const maxDurationSeconds = limits?.maxDurationSeconds ?? resolveVoiceMaxDurationSeconds();
+
+  const metaCheck = validateAudioPayloadMetadata(
+    {
+      byteLength: decodedBuffer.byteLength,
+      mimeType: mimeTypeRaw,
+      durationSeconds,
+    },
+    { maxBytes, maxDurationSeconds },
+  );
+
+  if (!metaCheck.valid) {
+    const isTooLarge = decodedBuffer.byteLength > maxBytes;
+    return {
+      error: metaCheck.error,
+      statusCode: isTooLarge ? 413 : 400,
+    };
+  }
+
+  let fieldContext: VoiceFieldContext | undefined;
+  if (raw.fieldContext !== undefined && raw.fieldContext !== null) {
+    if (typeof raw.fieldContext !== 'object' || Array.isArray(raw.fieldContext)) {
+      return { error: 'fieldContext must be a JSON object.', statusCode: 400 };
+    }
+    const ctx = raw.fieldContext as Record<string, unknown>;
+    fieldContext = {
+      fieldLabel: sanitizeOptionalContextString(ctx.fieldLabel, 100),
+      moduleName: sanitizeOptionalContextString(ctx.moduleName, 80),
+      brandName: sanitizeOptionalContextString(ctx.brandName, 80),
+      brandIndustry: sanitizeOptionalContextString(ctx.brandIndustry, 80),
+    };
+  }
+
+  return {
+    data: {
+      audioBase64,
+      mimeType: metaCheck.normalizedMimeType,
+      audioBytes: decodedBuffer.byteLength,
+      durationSeconds: Number(durationSeconds.toFixed(2)),
+      fieldContext,
+    },
+  };
+}
+
+function logSanitizedVoiceMetadata(details: {
+  requestId?: string;
+  brandId?: string;
+  stage: 'transcribe' | 'refine';
+  model: string;
+  audioBytes: number;
+  durationSeconds: number;
+  elapsedMs: number;
+  status: 'ok' | 'retry' | 'error';
+  errorCategory?: AiErrorCategory;
+  mappedStatus?: number;
+}) {
+  const parts = [
+    details.requestId ? `requestId=${details.requestId}` : '',
+    details.brandId ? `brandId=${details.brandId}` : '',
+    `stage=${details.stage}`,
+    `model=${details.model}`,
+    `audioBytes=${details.audioBytes}`,
+    `durationSec=${details.durationSeconds}`,
+    `elapsedMs=${details.elapsedMs}`,
+    `status=${details.status}`,
+    details.errorCategory ? `errorCategory=${details.errorCategory}` : '',
+    details.mappedStatus ? `mappedStatus=${details.mappedStatus}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  // Strictly sanitized metadata only: never log audio bytes, base64, transcripts, or API keys.
+  if (details.status === 'error') {
+    console.error(`[GeminiVoice] ${parts}`);
+  } else {
+    console.info(`[GeminiVoice] ${parts}`);
+  }
+}
+
+function parseRefinedTranscriptionJson(rawJsonText: string): string | null {
+  const trimmed = rawJsonText.trim();
+  if (!trimmed) return null;
+
+  const withoutFences = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const parsed: unknown = JSON.parse(withoutFences);
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { refinedTranscription?: unknown }).refinedTranscription === 'string'
+    ) {
+      const value = (parsed as { refinedTranscription: string }).refinedTranscription.trim();
+      return value || null;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Centralized two-stage server-side Gemini audio transcription & refinement pipeline:
+ * 1. Transcribes audio via `gemini-3.5-transcribe` (falling back cleanly to multimodal
+ *    `gemini-4-hydrogen` / `gemini-3.1-flash-lite` if the transcription model is unavailable
+ *    or rate-limited).
+ * 2. Refines the raw transcript using `generateGeminiContent` with a dedicated,
+ *    independently measured prompt enforcing faithful meaning-preserving editing rules.
+ *
+ * Reuses the exact same `defaultClientFactory`, timeout budgeting, rate-limit handling,
+ * and sanitized logging discipline as the rest of BrandFlow AI.
+ */
+export async function transcribeAndRefineAudio(
+  input: ValidatedVoiceTranscribeInput,
+  options?: {
+    apiKey?: string;
+    timeoutMs?: number;
+    transcribeAttemptTimeoutMs?: number;
+    retryBaseDelayMs?: number;
+    useRateLimitCooldown?: boolean;
+    now?: () => number;
+    clientFactory?: (apiKey: string) => GeminiClientLike;
+    diagnostics?: GeminiDiagnosticContext;
+  },
+): Promise<VoiceTranscribeResponse> {
+  const apiKey = (options?.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    throw new GeminiConfigError();
+  }
+
+  const nowFn = options?.now ?? Date.now;
+  const startedAt = nowFn();
+  const totalTimeoutMs = options?.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
+  const deadline = startedAt + totalTimeoutMs;
+  const clientFactory = options?.clientFactory ?? defaultClientFactory;
+  const client = clientFactory(apiKey);
+  const requestId = options?.diagnostics?.requestId ?? `voice-${startedAt}`;
+
+  // Stage 1: Faithful audio transcription
+  const audioContents: GeminiContentsPayload = {
+    parts: [
+      {
+        inlineData: {
+          mimeType: input.mimeType,
+          data: input.audioBase64,
+        },
+      },
+      {
+        text: VOICE_RAW_TRANSCRIPTION_INSTRUCTION,
+      },
+    ],
+  };
+
+  const stage1Models: ReadonlyArray<AllowedGeminiAudioModel | AllowedGeminiModel> = [
+    DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+    DEFAULT_GEMINI_MODEL,
+    FALLBACK_GEMINI_MODEL,
+  ];
+
+  let rawTranscription = '';
+  let transcriptionModel: AllowedGeminiAudioModel | AllowedGeminiModel =
+    DEFAULT_GEMINI_TRANSCRIBE_MODEL;
+  let stage1Error: GeminiProviderError | GeminiTimeoutError | null = null;
+
+  for (let idx = 0; idx < stage1Models.length; idx += 1) {
+    const candidateModel = stage1Models[idx];
+    const remainingMs = deadline - nowFn();
+    if (remainingMs <= 1_000) {
+      throw new GeminiTimeoutError('Audio transcription timed out. Please try again.');
+    }
+
+    const isLastModel = idx === stage1Models.length - 1;
+    const perAttemptCap = options?.transcribeAttemptTimeoutMs ?? 20_000;
+    // Reserve budget for Stage 2 refinement when possible
+    const stage1BudgetMs = isLastModel
+      ? Math.max(2_000, remainingMs - 8_000)
+      : Math.min(perAttemptCap, Math.max(2_000, Math.floor(remainingMs * 0.55)));
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new GeminiTimeoutError('Audio transcription timed out. Please try again.'));
+      }, stage1BudgetMs);
+    });
+
+    try {
+      const config: {
+        abortSignal: AbortSignal;
+        thinkingConfig?: { thinkingLevel: ThinkingLevel };
+      } = {
+        abortSignal: controller.signal,
+      };
+      if (candidateModel === 'gemini-4-hydrogen') {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+
+      const response = await Promise.race([
+        client.models.generateContent({
+          model: candidateModel,
+          contents: audioContents,
+          config,
+        }),
+        timeoutPromise,
+      ]);
+
+      const text = typeof response?.text === 'string' ? response.text.trim() : '';
+      if (!text) {
+        if (candidateModel === DEFAULT_GEMINI_TRANSCRIBE_MODEL) {
+          throw new GeminiVoiceValidationError(
+            'No clear speech was detected in this recording. Please speak clearly and try again.',
+            422,
+          );
+        }
+        throw new GeminiProviderError(
+          'AI transcription returned an empty response. Please try again.',
+          502,
+          'invalid_ai_response',
+        );
+      }
+
+      rawTranscription = text;
+      transcriptionModel = candidateModel;
+      stage1Error = null;
+      logSanitizedVoiceMetadata({
+        requestId,
+        brandId: options?.diagnostics?.brandId,
+        stage: 'transcribe',
+        model: candidateModel,
+        audioBytes: input.audioBytes,
+        durationSeconds: input.durationSeconds,
+        elapsedMs: Math.max(0, nowFn() - startedAt),
+        status: 'ok',
+      });
+      break;
+    } catch (err) {
+      if (err instanceof GeminiConfigError || err instanceof GeminiVoiceValidationError) {
+        throw err;
+      }
+      const mapped = sanitizeProviderError(err, { triedFallback: idx > 0 });
+      stage1Error = mapped;
+
+      const status = readNumericStatus(err);
+      const isAuthFailure = mapped.errorCategory === 'authentication_failure';
+      const canFallback =
+        !isLastModel &&
+        !isAuthFailure &&
+        deadline - nowFn() > 5_000 &&
+        (isRateLimitError(err) ||
+          isRetryableProviderError(err) ||
+          err instanceof GeminiTimeoutError ||
+          status === 404 ||
+          status === 400);
+
+      logSanitizedVoiceMetadata({
+        requestId,
+        brandId: options?.diagnostics?.brandId,
+        stage: 'transcribe',
+        model: candidateModel,
+        audioBytes: input.audioBytes,
+        durationSeconds: input.durationSeconds,
+        elapsedMs: Math.max(0, nowFn() - startedAt),
+        status: canFallback ? 'retry' : 'error',
+        errorCategory: mapped.errorCategory,
+        mappedStatus: mapped.statusCode,
+      });
+
+      if (!canFallback) {
+        throw mapped;
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  if (stage1Error || !rawTranscription) {
+    throw (
+      stage1Error ??
+      new GeminiProviderError('Audio transcription failed. Please try again.', 502)
+    );
+  }
+
+  if (isNoSpeechTranscript(rawTranscription)) {
+    throw new GeminiVoiceValidationError(
+      'No clear speech was detected in this recording. Please speak clearly and try again.',
+      422,
+    );
+  }
+
+  // Stage 2: Dedicated, measured Gemini refinement
+  const builtPrompt = buildVoiceRefinementPrompt({
+    rawTranscription,
+    fieldContext: input.fieldContext,
+    maxPromptLength: MAX_VOICE_REFINEMENT_PROMPT_LENGTH,
+  });
+
+  if (!builtPrompt.withinLimit) {
+    throw new GeminiVoiceValidationError(
+      `The transcribed speech exceeds the ${builtPrompt.limit}-character refinement limit. Please record shorter segments so no spoken content is lost.`,
+      422,
+    );
+  }
+
+  const remainingForRefineMs = deadline - nowFn();
+  if (remainingForRefineMs <= 1_500) {
+    throw new GeminiTimeoutError('Voice refinement timed out. Please retry transcription.');
+  }
+
+  const refineStartedAt = nowFn();
+  const refineResult = await generateGeminiContent(
+    {
+      prompt: builtPrompt.prompt,
+      model: DEFAULT_GEMINI_MODEL,
+      responseMimeType: 'application/json',
+      responseSchema: VOICE_REFINEMENT_RESPONSE_SCHEMA,
+    },
+    {
+      apiKey,
+      timeoutMs: remainingForRefineMs,
+      retryBaseDelayMs: options?.retryBaseDelayMs,
+      useRateLimitCooldown: options?.useRateLimitCooldown,
+      now: nowFn,
+      clientFactory: () => client,
+      diagnostics: {
+        requestId,
+        brandId: options?.diagnostics?.brandId,
+        stage: 'voice-refine',
+      },
+    },
+  );
+
+  const refinedTranscription = parseRefinedTranscriptionJson(refineResult.text);
+  if (!refinedTranscription) {
+    logSanitizedVoiceMetadata({
+      requestId,
+      brandId: options?.diagnostics?.brandId,
+      stage: 'refine',
+      model: refineResult.model,
+      audioBytes: input.audioBytes,
+      durationSeconds: input.durationSeconds,
+      elapsedMs: Math.max(0, nowFn() - refineStartedAt),
+      status: 'error',
+      errorCategory: 'invalid_ai_response',
+      mappedStatus: 502,
+    });
+    throw new GeminiProviderError(
+      'AI transcription refinement returned an unexpected format. Please retry.',
+      502,
+      'invalid_ai_response',
+    );
+  }
+
+  logSanitizedVoiceMetadata({
+    requestId,
+    brandId: options?.diagnostics?.brandId,
+    stage: 'refine',
+    model: refineResult.model,
+    audioBytes: input.audioBytes,
+    durationSeconds: input.durationSeconds,
+    elapsedMs: Math.max(0, nowFn() - refineStartedAt),
+    status: 'ok',
+  });
+
+  return {
+    status: 'success',
+    requestId,
+    rawTranscription,
+    refinedTranscription,
+    transcriptionModel,
+    refinementModel: refineResult.model,
+    durationSeconds: input.durationSeconds,
+    generatedAt: refineResult.generatedAt,
+    promptMetrics: {
+      rawTranscriptionChars: rawTranscription.length,
+      refinementPromptChars: builtPrompt.charLength,
+      refinementPromptLimit: builtPrompt.limit,
+    },
+  };
+}
+

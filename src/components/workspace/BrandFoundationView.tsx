@@ -19,6 +19,7 @@ import { api } from '../../services/api';
 import { executeBrandPrompt } from '../../services/promptExecution';
 import type { Brand, BrandStrategyModule, ModuleStatus } from '../../types/brand';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { VoiceTextarea } from '../voice';
 import {
   FOUNDATION_SECTIONS,
   applyAiSynthesisResult,
@@ -39,11 +40,17 @@ import {
   type SectionValidationErrors,
 } from '../../utils/brandFoundationLogic';
 
+import {
+  buildBrandFoundationSnapshot,
+} from '../../utils/unsavedChanges';
+import { useTrackedDraftState } from '../../utils/useUnsavedDraft';
+
 interface BrandFoundationViewProps {
   brand: Brand;
   onModuleSaved: (module: BrandStrategyModule) => void | Promise<void>;
   onToast: (type: 'success' | 'error', message: string) => void;
   onNavigateToBrandSettings: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function createCoreValueId(): string {
@@ -67,10 +74,23 @@ export function BrandFoundationView({
   onModuleSaved,
   onToast,
   onNavigateToBrandSettings,
+  onDirtyChange,
 }: BrandFoundationViewProps) {
-  const [foundation, setFoundation] = useState<BrandFoundationState>(() =>
-    createInitialBrandFoundationState(brand),
-  );
+  const [newAttributeInput, setNewAttributeInput] = useState<string>('');
+  const {
+    state: foundation,
+    setDraftState: setFoundation,
+    markBaseline,
+    clearBaseline,
+    getSaveContext,
+    reconcileSaved,
+  } = useTrackedDraftState({
+    initialState: () => createInitialBrandFoundationState(brand),
+    brandId: brand.id,
+    buildSnapshot: (s) => buildBrandFoundationSnapshot(s, newAttributeInput),
+    buildBaselineSnapshot: (s) => buildBrandFoundationSnapshot(s, ''),
+    onDirtyChange,
+  });
   const [moduleStatus, setModuleStatus] = useState<ModuleStatus>(
     brand.moduleStatuses.brandFoundation ?? 'not_started',
   );
@@ -86,7 +106,6 @@ export function BrandFoundationView({
   } | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [showRegenerateConfirm, setShowRegenerateConfirm] = useState<boolean>(false);
-  const [newAttributeInput, setNewAttributeInput] = useState<string>('');
 
   // Load persisted brandFoundation module strictly for this brandId
   useEffect(() => {
@@ -96,6 +115,8 @@ export function BrandFoundationView({
     setSectionErrors({});
     setMissingInfoNotice(null);
     setAiError(null);
+    setNewAttributeInput('');
+    clearBaseline();
 
     api
       .listStrategyModules(brand.id)
@@ -103,7 +124,7 @@ export function BrandFoundationView({
         if (cancelled) return;
         const existing = modules.find((m) => m.moduleKey === 'brandFoundation');
         const hydrated = hydrateBrandFoundationState(brand, existing);
-        setFoundation(hydrated);
+        markBaseline(hydrated);
         setModuleStatus(existing?.status ?? brand.moduleStatuses.brandFoundation ?? 'not_started');
 
         if (existing?.status === 'completed') {
@@ -115,7 +136,7 @@ export function BrandFoundationView({
       })
       .catch((err) => {
         if (cancelled) return;
-        setFoundation(createInitialBrandFoundationState(brand));
+        clearBaseline(createInitialBrandFoundationState(brand));
         setLoadError(
           err instanceof Error ? err.message : 'Unable to load Brand Foundation data.',
         );
@@ -127,7 +148,7 @@ export function BrandFoundationView({
     return () => {
       cancelled = true;
     };
-  }, [brand.id]);
+  }, [brand.id, clearBaseline, markBaseline]);
 
   const progress = useMemo(() => computeFoundationProgress(foundation), [foundation]);
   const completionCheck = useMemo(
@@ -141,15 +162,20 @@ export function BrandFoundationView({
     requestedStatus: ModuleStatus,
     successMessage?: string,
   ): Promise<boolean> => {
+    const saveContext = getSaveContext();
     setSaving(true);
     try {
       const payload = buildFoundationUpsertPayload(nextState, requestedStatus);
       const { module } = await api.upsertStrategyModule(
-        brand.id,
+        saveContext.requestBrandId,
         'brandFoundation',
         payload,
       );
-      setFoundation(hydrateBrandFoundationState(brand, module));
+      const refreshed = hydrateBrandFoundationState(brand, module);
+      const outcome = reconcileSaved(refreshed, saveContext);
+      if (outcome.status === 'stale_brand') {
+        return false;
+      }
       setModuleStatus(module.status);
       await onModuleSaved(module);
       if (successMessage) {
@@ -638,11 +664,14 @@ export function BrandFoundationView({
               >
                 Problem the brand exists to address *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="purpose-problem"
                 rows={2}
                 value={foundation.purpose.problemAddressed}
-                onChange={(e) => updatePurpose({ problemAddressed: e.target.value })}
+                onValueChange={(next) => updatePurpose({ problemAddressed: next })}
+                voiceLabel="Problem Addressed"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="What specific gap or frustration does your brand step in to fix?"
                 className={inputClass(Boolean(sectionErrors.problemAddressed))}
               />
@@ -732,11 +761,14 @@ export function BrandFoundationView({
                   Build Draft from My Inputs
                 </button>
               </div>
-              <textarea
+              <VoiceTextarea
                 id="purpose-statement"
                 rows={3}
                 value={foundation.purpose.statement}
-                onChange={(e) => updatePurpose({ statement: e.target.value })}
+                onValueChange={(next) => updatePurpose({ statement: next })}
+                voiceLabel="Brand Purpose Statement"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="Write or refine your brand purpose statement here before approving."
                 className={inputClass(Boolean(sectionErrors.statement))}
               />
@@ -769,11 +801,14 @@ export function BrandFoundationView({
               >
                 What the business does *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="mission-what"
                 rows={2}
                 value={foundation.mission.whatBusinessDoes}
-                onChange={(e) => updateMission({ whatBusinessDoes: e.target.value })}
+                onValueChange={(next) => updateMission({ whatBusinessDoes: next })}
+                voiceLabel="What the Business Does"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 className={inputClass(Boolean(sectionErrors.whatBusinessDoes))}
               />
               {sectionErrors.whatBusinessDoes && (
@@ -788,11 +823,14 @@ export function BrandFoundationView({
               >
                 Who it serves *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="mission-who"
                 rows={2}
                 value={foundation.mission.whoItServes}
-                onChange={(e) => updateMission({ whoItServes: e.target.value })}
+                onValueChange={(next) => updateMission({ whoItServes: next })}
+                voiceLabel="Who It Serves"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 className={inputClass(Boolean(sectionErrors.whoItServes))}
               />
               {sectionErrors.whoItServes && (
@@ -807,11 +845,14 @@ export function BrandFoundationView({
               >
                 How it serves them *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="mission-how"
                 rows={2}
                 value={foundation.mission.howItServes}
-                onChange={(e) => updateMission({ howItServes: e.target.value })}
+                onValueChange={(next) => updateMission({ howItServes: next })}
+                voiceLabel="How It Serves Them"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 className={inputClass(Boolean(sectionErrors.howItServes))}
               />
               {sectionErrors.howItServes && (
@@ -826,11 +867,14 @@ export function BrandFoundationView({
               >
                 The value it delivers *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="mission-value"
                 rows={2}
                 value={foundation.mission.valueDelivered}
-                onChange={(e) => updateMission({ valueDelivered: e.target.value })}
+                onValueChange={(next) => updateMission({ valueDelivered: next })}
+                voiceLabel="Value Delivered"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="Concrete outcome or benefit experienced by customers"
                 className={inputClass(Boolean(sectionErrors.valueDelivered))}
               />
@@ -880,11 +924,14 @@ export function BrandFoundationView({
                   Build Draft from My Inputs
                 </button>
               </div>
-              <textarea
+              <VoiceTextarea
                 id="mission-statement"
                 rows={3}
                 value={foundation.mission.statement}
-                onChange={(e) => updateMission({ statement: e.target.value })}
+                onValueChange={(next) => updateMission({ statement: next })}
+                voiceLabel="Mission Statement"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="Write or refine your mission statement before approving."
                 className={inputClass(Boolean(sectionErrors.statement))}
               />
@@ -917,11 +964,14 @@ export function BrandFoundationView({
               >
                 The future the brand wants to create *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="vision-future"
                 rows={2}
                 value={foundation.vision.futureCreated}
-                onChange={(e) => updateVision({ futureCreated: e.target.value })}
+                onValueChange={(next) => updateVision({ futureCreated: next })}
+                voiceLabel="Future the Brand Creates"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="What does the market or customer reality look like in 5-10 years?"
                 className={inputClass(Boolean(sectionErrors.futureCreated))}
               />
@@ -938,11 +988,14 @@ export function BrandFoundationView({
                 >
                   Long-term ambition *
                 </label>
-                <textarea
+                <VoiceTextarea
                   id="vision-ambition"
                   rows={2}
                   value={foundation.vision.longTermAmbition}
-                  onChange={(e) => updateVision({ longTermAmbition: e.target.value })}
+                  onValueChange={(next) => updateVision({ longTermAmbition: next })}
+                  voiceLabel="Long-Term Ambition"
+                  voiceModule="Brand Foundation"
+                  voiceBrandId={brand.id}
                   className={inputClass(Boolean(sectionErrors.longTermAmbition))}
                 />
                 {sectionErrors.longTermAmbition && (
@@ -957,11 +1010,14 @@ export function BrandFoundationView({
                 >
                   Impact it hopes to achieve *
                 </label>
-                <textarea
+                <VoiceTextarea
                   id="vision-impact"
                   rows={2}
                   value={foundation.vision.impactAchieved}
-                  onChange={(e) => updateVision({ impactAchieved: e.target.value })}
+                  onValueChange={(next) => updateVision({ impactAchieved: next })}
+                  voiceLabel="Impact Achieved"
+                  voiceModule="Brand Foundation"
+                  voiceBrandId={brand.id}
                   placeholder="Who changes and how as a result of this work?"
                   className={inputClass(Boolean(sectionErrors.impactAchieved))}
                 />
@@ -1010,11 +1066,14 @@ export function BrandFoundationView({
                   Build Draft from My Inputs
                 </button>
               </div>
-              <textarea
+              <VoiceTextarea
                 id="vision-statement"
                 rows={3}
                 value={foundation.vision.statement}
-                onChange={(e) => updateVision({ statement: e.target.value })}
+                onValueChange={(next) => updateVision({ statement: next })}
+                voiceLabel="Vision Statement"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="Write or refine your vision statement before approving."
                 className={inputClass(Boolean(sectionErrors.statement))}
               />
@@ -1150,17 +1209,20 @@ export function BrandFoundationView({
                           >
                             Behaviors That Demonstrate It *
                           </label>
-                          <textarea
+                          <VoiceTextarea
                             id={`value-behaviors-${item.id}`}
                             rows={2}
                             value={item.behaviors}
-                            onChange={(e) =>
+                            onValueChange={(next) =>
                               updateCoreValues(
                                 foundation.coreValues.values.map((v) =>
-                                  v.id === item.id ? { ...v, behaviors: e.target.value } : v,
+                                  v.id === item.id ? { ...v, behaviors: next } : v,
                                 ),
                               )
                             }
+                            voiceLabel={`Core Value ${idx + 1} Behaviors`}
+                            voiceModule="Brand Foundation"
+                            voiceBrandId={brand.id}
                             placeholder="Observable actions customers and team members see every week"
                             className={inputClass(false)}
                           />
@@ -1173,17 +1235,20 @@ export function BrandFoundationView({
                           >
                             Why It Matters *
                           </label>
-                          <textarea
+                          <VoiceTextarea
                             id={`value-why-${item.id}`}
                             rows={2}
                             value={item.whyItMatters}
-                            onChange={(e) =>
+                            onValueChange={(next) =>
                               updateCoreValues(
                                 foundation.coreValues.values.map((v) =>
-                                  v.id === item.id ? { ...v, whyItMatters: e.target.value } : v,
+                                  v.id === item.id ? { ...v, whyItMatters: next } : v,
                                 ),
                               )
                             }
+                            voiceLabel={`Core Value ${idx + 1} Rationale`}
+                            voiceModule="Brand Foundation"
+                            voiceBrandId={brand.id}
                             placeholder="Strategic impact on customer trust and decision-making"
                             className={inputClass(false)}
                           />
@@ -1258,11 +1323,14 @@ export function BrandFoundationView({
               >
                 Customer Problem *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="pos-customer-problem"
                 rows={2}
                 value={foundation.positioning.customerProblem}
-                onChange={(e) => updatePositioning({ customerProblem: e.target.value })}
+                onValueChange={(next) => updatePositioning({ customerProblem: next })}
+                voiceLabel="Customer Problem"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 className={inputClass(Boolean(sectionErrors.customerProblem))}
               />
               {sectionErrors.customerProblem && (
@@ -1277,11 +1345,14 @@ export function BrandFoundationView({
               >
                 Brand Solution *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="pos-brand-solution"
                 rows={2}
                 value={foundation.positioning.brandSolution}
-                onChange={(e) => updatePositioning({ brandSolution: e.target.value })}
+                onValueChange={(next) => updatePositioning({ brandSolution: next })}
+                voiceLabel="Brand Solution"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 className={inputClass(Boolean(sectionErrors.brandSolution))}
               />
               {sectionErrors.brandSolution && (
@@ -1296,13 +1367,16 @@ export function BrandFoundationView({
               >
                 Differentiating Advantage *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="pos-advantage"
                 rows={2}
                 value={foundation.positioning.differentiatingAdvantage}
-                onChange={(e) =>
-                  updatePositioning({ differentiatingAdvantage: e.target.value })
+                onValueChange={(next) =>
+                  updatePositioning({ differentiatingAdvantage: next })
                 }
+                voiceLabel="Differentiating Advantage"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="What makes your delivery measurably better or harder to copy"
                 className={inputClass(Boolean(sectionErrors.differentiatingAdvantage))}
               />
@@ -1320,11 +1394,14 @@ export function BrandFoundationView({
               >
                 Competitive Distinction *
               </label>
-              <textarea
+              <VoiceTextarea
                 id="pos-competitive-distinction"
                 rows={2}
                 value={foundation.positioning.competitiveDistinction}
-                onChange={(e) => updatePositioning({ competitiveDistinction: e.target.value })}
+                onValueChange={(next) => updatePositioning({ competitiveDistinction: next })}
+                voiceLabel="Competitive Distinction"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="How you differ directly from named competitors or status quo"
                 className={inputClass(Boolean(sectionErrors.competitiveDistinction))}
               />
@@ -1488,11 +1565,14 @@ export function BrandFoundationView({
                   Build Draft from My Inputs
                 </button>
               </div>
-              <textarea
+              <VoiceTextarea
                 id="pos-statement"
                 rows={3}
                 value={foundation.positioning.statement}
-                onChange={(e) => updatePositioning({ statement: e.target.value })}
+                onValueChange={(next) => updatePositioning({ statement: next })}
+                voiceLabel="Brand Positioning Statement"
+                voiceModule="Brand Foundation"
+                voiceBrandId={brand.id}
                 placeholder="Write or refine your positioning statement before approving."
                 className={inputClass(Boolean(sectionErrors.statement))}
               />

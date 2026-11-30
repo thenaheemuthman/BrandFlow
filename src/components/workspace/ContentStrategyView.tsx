@@ -98,6 +98,9 @@ import {
   ContentThemesPanel,
 } from './ContentStrategyPanels';
 
+import { buildContentStrategySnapshot } from '../../utils/unsavedChanges';
+import { useTrackedDraftState } from '../../utils/useUnsavedDraft';
+
 interface ContentStrategyViewProps {
   brand: Brand;
   onModuleSaved: (module: BrandStrategyModule) => void | Promise<void>;
@@ -107,6 +110,7 @@ interface ContentStrategyViewProps {
   onNavigateToCustomerIntelligence: () => void;
   onNavigateToMarketingStrategy: () => void;
   onNavigateToBrandSettings: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type RegenTarget =
@@ -142,10 +146,21 @@ export function ContentStrategyView({
   onNavigateToCustomerIntelligence,
   onNavigateToMarketingStrategy,
   onNavigateToBrandSettings,
+  onDirtyChange,
 }: ContentStrategyViewProps) {
-  const [strategy, setStrategy] = useState<ContentStrategyState>(() =>
-    createInitialContentStrategyState(brand),
-  );
+  const {
+    state: strategy,
+    setDraftState: setStrategy,
+    markBaseline,
+    clearBaseline,
+    getSaveContext,
+    reconcileSaved,
+  } = useTrackedDraftState({
+    initialState: () => createInitialContentStrategyState(brand),
+    brandId: brand.id,
+    buildSnapshot: buildContentStrategySnapshot,
+    onDirtyChange,
+  });
   const [strategyModules, setStrategyModules] = useState<BrandStrategyModule[]>([]);
   const [moduleStatus, setModuleStatus] = useState<ModuleStatus>(
     brand.moduleStatuses.contentStrategy ?? 'not_started',
@@ -187,6 +202,7 @@ export function ContentStrategyView({
     setMissingInfoNotice(null);
     setErrorsMap({});
     setEditingIds({});
+    clearBaseline();
 
     api
       .listStrategyModules(brand.id)
@@ -207,7 +223,7 @@ export function ContentStrategyView({
           existingCs,
           readiness?.dependencyEvaluation.upstreamSnapshot ?? null,
         );
-        setStrategy(hydrated);
+        markBaseline(hydrated);
         setModuleStatus(
           existingCs?.status ?? brand.moduleStatuses.contentStrategy ?? 'not_started',
         );
@@ -221,7 +237,7 @@ export function ContentStrategyView({
       .catch((err) => {
         if (cancelled) return;
         setStrategyModules([]);
-        setStrategy(createInitialContentStrategyState(brand));
+        clearBaseline(createInitialContentStrategyState(brand));
         setLoadError(
           err instanceof Error ? err.message : 'Unable to load Content Strategy workspace.',
         );
@@ -233,7 +249,7 @@ export function ContentStrategyView({
     return () => {
       cancelled = true;
     };
-  }, [brand.id, reloadNonce]);
+  }, [brand.id, reloadNonce, clearBaseline, markBaseline]);
 
   const objectivesReadiness = useMemo(() => {
     try {
@@ -348,16 +364,24 @@ export function ContentStrategyView({
     requestedStatus: ModuleStatus,
     successMessage?: string,
   ): Promise<{ saved: boolean; state: ContentStrategyState; error?: string }> => {
+    const saveContext = getSaveContext();
     setSaving(true);
     try {
       const payload = buildContentStrategyUpsertPayload(nextState, requestedStatus);
-      const { module } = await api.upsertStrategyModule(brand.id, 'contentStrategy', payload);
+      const { module } = await api.upsertStrategyModule(
+        saveContext.requestBrandId,
+        'contentStrategy',
+        payload,
+      );
       const refreshed = hydrateContentStrategyState(
         brand,
         module,
         objectivesReadiness.dependencyEvaluation.upstreamSnapshot ?? nextState.upstreamSnapshot,
       );
-      setStrategy(refreshed);
+      const outcome = reconcileSaved(refreshed, saveContext);
+      if (outcome.status === 'stale_brand') {
+        return { saved: false, state: nextState, error: 'Workspace brand changed.' };
+      }
       setModuleStatus(module.status);
       setStrategyModules((prev) => [
         ...prev.filter((m) => m.moduleKey !== 'contentStrategy'),
@@ -367,7 +391,7 @@ export function ContentStrategyView({
       if (successMessage) {
         onToast('success', successMessage);
       }
-      return { saved: true, state: refreshed };
+      return { saved: true, state: outcome.nextState };
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to save Content Strategy.';

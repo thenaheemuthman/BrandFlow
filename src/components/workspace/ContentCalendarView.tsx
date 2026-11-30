@@ -65,6 +65,16 @@ interface ContentCalendarViewProps {
   onToast: (type: 'success' | 'error', message: string) => void;
   onNavigateToSection: (section: WorkspaceSection) => void;
   onOpenInContentStudio?: (payload: ContentStudioHandoffPayload) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRequestConfirmDiscard?: (
+    onDiscard: () => void,
+    options?: {
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+    },
+  ) => void;
 }
 
 function classifyClientError(err: unknown): {
@@ -103,6 +113,8 @@ export function ContentCalendarView({
   onToast,
   onNavigateToSection,
   onOpenInContentStudio,
+  onDirtyChange,
+  onRequestConfirmDiscard,
 }: ContentCalendarViewProps) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -139,6 +151,20 @@ export function ContentCalendarView({
   const [itemToDelete, setItemToDelete] = useState<ContentCalendarItem | null>(null);
   const [calendarToDelete, setCalendarToDelete] = useState<ContentCalendar | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [setupDirty, setSetupDirty] = useState(false);
+  const [drawerDirty, setDrawerDirty] = useState(false);
+
+  const combinedDirty = (showSetupPanel && setupDirty) || (drawerState.open && drawerDirty);
+
+  useEffect(() => {
+    onDirtyChange?.(combinedDirty);
+  }, [combinedDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   const loadCalendarDetail = useCallback(
     async (calendarId: string) => {
@@ -192,11 +218,14 @@ export function ContentCalendarView({
     setActiveCalendar(null);
     setCalendars([]);
     setGenerationError(null);
+    setSetupDirty(false);
+    setDrawerDirty(false);
+    onDirtyChange?.(false);
     void loadWorkspaceData();
     return () => {
       abortControllerRef.current?.abort();
     };
-  }, [brand.id, loadWorkspaceData]);
+  }, [brand.id, loadWorkspaceData, onDirtyChange]);
 
   const prerequisites = useMemo(
     () => evaluateCalendarPrerequisites(brand, strategyModules),
@@ -612,6 +641,8 @@ export function ContentCalendarView({
             }
           : null,
       );
+      setDrawerDirty(false);
+      onDirtyChange?.(false);
       setDrawerState({ open: false });
       onToast('success', `Added "${item.title}" to calendar.`);
     } catch (err) {
@@ -642,6 +673,8 @@ export function ContentCalendarView({
             }
           : null,
       );
+      setDrawerDirty(false);
+      onDirtyChange?.(false);
       setDrawerState({ open: false });
       onToast('success', `Saved changes to "${item.title}".`);
     } catch (err) {
@@ -702,6 +735,8 @@ export function ContentCalendarView({
             }
           : null,
       );
+      setDrawerDirty(false);
+      onDirtyChange?.(false);
       setDrawerState({ open: false });
       onToast('success', `Duplicated "${item.title}".`);
     } catch (err) {
@@ -725,6 +760,8 @@ export function ContentCalendarView({
           : null,
       );
       if (drawerState.open && drawerState.mode === 'edit' && drawerState.item.id === itemToDelete.id) {
+        setDrawerDirty(false);
+        onDirtyChange?.(false);
         setDrawerState({ open: false });
       }
       onToast('success', `Removed "${itemToDelete.title}".`);
@@ -859,10 +896,24 @@ export function ContentCalendarView({
                   disabled={generating || loadingCalendarDetail}
                   onChange={(e) => {
                     const nextId = e.target.value;
-                    setShowSetupPanel(false);
-                    setGenerationError(null);
-                    clearFilters();
-                    void loadCalendarDetail(nextId);
+                    const switchCalendar = () => {
+                      setSetupDirty(false);
+                      onDirtyChange?.(false);
+                      setShowSetupPanel(false);
+                      setGenerationError(null);
+                      clearFilters();
+                      void loadCalendarDetail(nextId);
+                    };
+                    if (showSetupPanel && setupDirty && onRequestConfirmDiscard) {
+                      onRequestConfirmDiscard(switchCalendar, {
+                        title: 'Discard calendar setup changes?',
+                        description:
+                          'You have unsaved changes in the calendar setup form. Switching calendars will discard them.',
+                        confirmLabel: 'Discard Changes',
+                      });
+                      return;
+                    }
+                    switchCalendar();
                   }}
                   className="max-w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none"
                 >
@@ -920,7 +971,27 @@ export function ContentCalendarView({
             <button
               type="button"
               disabled={generating}
-              onClick={() => setShowSetupPanel((prev) => !prev)}
+              onClick={() => {
+                if (showSetupPanel) {
+                  const leaveSetup = () => {
+                    setSetupDirty(false);
+                    onDirtyChange?.(false);
+                    setShowSetupPanel(false);
+                  };
+                  if (setupDirty && onRequestConfirmDiscard) {
+                    onRequestConfirmDiscard(leaveSetup, {
+                      title: 'Discard calendar setup changes?',
+                      description:
+                        'You have unsaved changes in the new calendar setup form. Returning to the calendar will discard them.',
+                      confirmLabel: 'Discard Changes',
+                    });
+                    return;
+                  }
+                  leaveSetup();
+                } else {
+                  setShowSetupPanel(true);
+                }
+              }}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
             >
               <CalendarDays className="h-4 w-4" strokeWidth={1.75} />
@@ -986,7 +1057,28 @@ export function ContentCalendarView({
           generating={generating}
           onGenerate={handleGenerateNewCalendar}
           onCreateBlank={handleCreateBlankCalendar}
-          onCancel={activeCalendar ? () => setShowSetupPanel(false) : undefined}
+          onDirtyChange={setSetupDirty}
+          onCancel={
+            activeCalendar
+              ? () => {
+                  const leaveSetup = () => {
+                    setSetupDirty(false);
+                    onDirtyChange?.(false);
+                    setShowSetupPanel(false);
+                  };
+                  if (setupDirty && onRequestConfirmDiscard) {
+                    onRequestConfirmDiscard(leaveSetup, {
+                      title: 'Discard calendar setup changes?',
+                      description:
+                        'You have unsaved changes in the new calendar setup form. Cancelling will discard them.',
+                      confirmLabel: 'Discard Changes',
+                    });
+                    return;
+                  }
+                  leaveSetup();
+                }
+              : undefined
+          }
         />
       )}
 
@@ -1233,8 +1325,22 @@ export function ContentCalendarView({
           onSaveUpdate={handleSaveUpdateItem}
           onDuplicate={handleDuplicateItem}
           onDelete={(item) => setItemToDelete(item)}
-          onOpenInContentStudio={onOpenInContentStudio}
-          onClose={() => setDrawerState({ open: false })}
+          onDirtyChange={setDrawerDirty}
+          onRequestConfirmDiscard={onRequestConfirmDiscard}
+          onOpenInContentStudio={
+            onOpenInContentStudio
+              ? (payload) => {
+                  setDrawerDirty(false);
+                  onDirtyChange?.(false);
+                  onOpenInContentStudio(payload);
+                }
+              : undefined
+          }
+          onClose={() => {
+            setDrawerDirty(false);
+            onDirtyChange?.(false);
+            setDrawerState({ open: false });
+          }}
         />
       )}
 

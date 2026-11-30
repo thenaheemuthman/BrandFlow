@@ -673,10 +673,34 @@ export function projectContentSupplementalMessaging(
     const summary = isRecord(content.approvedSummary) ? content.approvedSummary : content;
     const out: Record<string, unknown> = {};
     if (base.coreValueProposition) out.coreValueProposition = base.coreValueProposition;
-    if (base.voiceAttributes) out.voiceAttributes = base.voiceAttributes;
-    const voiceSrc = isRecord(summary.voiceAndTone) ? summary.voiceAndTone : null;
-    if (voiceSrc) {
-      const guardrails = trimStringArray(voiceSrc.guardrails, 4, 95);
+
+    const voiceObj = isRecord(base.voiceAndTone) ? base.voiceAndTone : null;
+    const voiceSrc = isRecord(summary.voiceAndTone)
+      ? summary.voiceAndTone
+      : isRecord(content.voiceAndTone)
+        ? content.voiceAndTone
+        : null;
+
+    const voiceAttrs =
+      voiceObj?.attributes ??
+      base.voiceAttributes ??
+      (voiceSrc ? cleanValueForCompactPrompt(voiceSrc.attributes, 6) : undefined) ??
+      (Array.isArray(summary.voiceAttributes)
+        ? trimStringArray(summary.voiceAttributes, 6, 55)
+        : Array.isArray(content.voiceAttributes)
+          ? trimStringArray(content.voiceAttributes, 6, 55)
+          : undefined);
+    if (voiceAttrs) out.voiceAttributes = voiceAttrs;
+
+    const voiceGuardrails =
+      voiceObj?.guardrails ??
+      (voiceSrc ? cleanValueForCompactPrompt(voiceSrc.guardrails, 4) : undefined);
+    if (voiceGuardrails && !out.voiceGuardrails) {
+      const guardrails = Array.isArray(voiceGuardrails)
+        ? trimStringArray(voiceGuardrails, 4, 95)
+        : typeof voiceGuardrails === 'string'
+          ? trimSentenceBounded(voiceGuardrails, 95)
+          : undefined;
       if (guardrails) out.voiceGuardrails = guardrails;
     }
     return out;
@@ -1269,16 +1293,7 @@ export function projectContentStrategySupplementalModule(
     return Object.keys(projected).length > 0 ? projected : null;
   }
 
-  // Never dump raw unprojected customerIntelligence, marketingStrategy, or contentStrategy
-  // into supplementalApprovedModules when a Content Strategy prompt didn't request them.
-  if (
-    moduleKey === 'customerIntelligence' ||
-    moduleKey === 'marketingStrategy' ||
-    moduleKey === 'contentStrategy'
-  ) {
-    return null;
-  }
-
-  const cleaned = cleanValueForCompactPrompt(modContent, 3);
-  return isRecord(cleaned) && Object.keys(cleaned).length > 0 ? cleaned : null;
+  // Never dump raw unprojected customerIntelligence, marketingStrategy, contentStrategy,
+  // or unrecognized module keys into supplementalApprovedModules.
+  return null;
 }

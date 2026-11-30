@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ModuleStatus } from '../../types/brand';
+import { VoiceTextarea } from '../voice';
 import {
   MARKETING_STRATEGY_SECTIONS,
   collectOutstandingInformationGaps,
@@ -429,10 +430,12 @@ export function GoalsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={goal.description}
-                        onChange={(e) => onUpdateGoal(goal.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateGoal(goal.id, { description: next })}
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="SMART Goal Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -443,12 +446,14 @@ export function GoalsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Strategic Rationale *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={goal.strategicRationale}
-                        onChange={(e) =>
-                          onUpdateGoal(goal.id, { strategicRationale: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateGoal(goal.id, { strategicRationale: next })
                         }
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="SMART Goal Strategic Rationale"
                         className={fieldClass(Boolean(errs.strategicRationale))}
                       />
                       {errs.strategicRationale && (
@@ -491,12 +496,14 @@ export function GoalsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Success Metrics (one per line) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={goal.successMetrics.join('\n')}
-                        onChange={(e) =>
-                          onUpdateGoal(goal.id, { successMetrics: linesToArray(e.target.value) })
+                        onValueChange={(next) =>
+                          onUpdateGoal(goal.id, { successMetrics: linesToArray(next) })
                         }
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="SMART Goal Success Metrics"
                         placeholder="Qualified consultations booked&#10;Briefing signup rate"
                         className={fieldClass(Boolean(errs.successMetrics))}
                       />
@@ -852,10 +859,12 @@ export function ObjectivesPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={obj.description}
-                        onChange={(e) => onUpdateObjective(obj.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateObjective(obj.id, { description: next })}
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="Marketing Objective Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -1219,12 +1228,14 @@ export function ChannelsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Strategic Rationale (Grounded in Personas & Strategy) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={ch.strategicRationale}
-                        onChange={(e) =>
-                          onUpdateChannel(ch.id, { strategicRationale: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateChannel(ch.id, { strategicRationale: next })
                         }
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="Channel Strategic Rationale"
                         className={fieldClass(Boolean(errs.strategicRationale))}
                       />
                       {errs.strategicRationale && (
@@ -1602,10 +1613,12 @@ export function TacticsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={tactic.description}
-                        onChange={(e) => onUpdateTactic(tactic.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateTactic(tactic.id, { description: next })}
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="Marketing Tactic Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -1616,12 +1629,14 @@ export function TacticsPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Execution Guidance (Concrete Steps & Format) *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={3}
                         value={tactic.executionGuidance}
-                        onChange={(e) =>
-                          onUpdateTactic(tactic.id, { executionGuidance: e.target.value })
+                        onValueChange={(next) =>
+                          onUpdateTactic(tactic.id, { executionGuidance: next })
                         }
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="Tactic Execution Guidance"
                         className={fieldClass(Boolean(errs.executionGuidance))}
                       />
                       {errs.executionGuidance && (
@@ -2000,10 +2015,12 @@ export function KpisPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={kpi.description}
-                        onChange={(e) => onUpdateKpi(kpi.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateKpi(kpi.id, { description: next })}
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="KPI Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -2402,10 +2419,12 @@ export function RoadmapPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Description *
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.description}
-                        onChange={(e) => onUpdateRoadmap(item.id, { description: e.target.value })}
+                        onValueChange={(next) => onUpdateRoadmap(item.id, { description: next })}
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="Roadmap Item Description"
                         className={fieldClass(Boolean(errs.description))}
                       />
                       {errs.description && (
@@ -2445,12 +2464,14 @@ export function RoadmapPanel({
                       <label className="block text-xs font-semibold text-slate-700">
                         Dependencies (one per line)
                       </label>
-                      <textarea
+                      <VoiceTextarea
                         rows={2}
                         value={item.dependencies.join('\n')}
-                        onChange={(e) =>
-                          onUpdateRoadmap(item.id, { dependencies: linesToArray(e.target.value) })
+                        onValueChange={(next) =>
+                          onUpdateRoadmap(item.id, { dependencies: linesToArray(next) })
                         }
+                        voiceModule="Marketing Strategy"
+                        voiceLabel="Roadmap Item Dependencies"
                         className={fieldClass(false)}
                       />
                     </div>

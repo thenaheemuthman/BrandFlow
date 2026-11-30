@@ -4,6 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  BrandAccessError,
+  CalendarValidationError,
+  ContentAssetValidationError,
   LocalJsonStorageRepository,
   SupabaseStorageRepository,
   validateServerBrandInput,
@@ -1079,5 +1082,1306 @@ test('Phase 2B Content Studio SQL migration and schema.sql define tables, constr
     assert.doesNotMatch(sql, /create policy "content_asset_versions_delete_own"/);
   }
 });
+
+test('DEF-03: schema.sql and Phase 2B migrations define public.set_updated_at() strictly before any updated_at trigger references it', async () => {
+  const sqlFiles = [
+    'supabase/schema.sql',
+    'supabase/migrations/20261121_phase2b_content_calendars.sql',
+    'supabase/migrations/20261121_phase2b_content_studio.sql',
+  ];
+
+  for (const relPath of sqlFiles) {
+    const sql = await fs.readFile(path.resolve(process.cwd(), relPath), 'utf-8');
+    const fnMatch = /create\s+or\s+replace\s+function\s+public\.set_updated_at\s*\(/i.exec(sql);
+    assert.ok(fnMatch, `${relPath} must define public.set_updated_at()`);
+    assert.match(
+      sql,
+      /create\s+or\s+replace\s+function\s+public\.set_updated_at\s*\([\s\S]*?set\s+search_path\s*=\s*''/i,
+      `${relPath} must preserve SET search_path = '' on public.set_updated_at()`,
+    );
+
+    const triggerRegex = /execute\s+(?:function|procedure)\s+public\.set_updated_at\s*\(/gi;
+    let trigMatch: RegExpExecArray | null;
+    let triggerCount = 0;
+    while ((trigMatch = triggerRegex.exec(sql)) !== null) {
+      triggerCount += 1;
+      assert.ok(
+        fnMatch.index < trigMatch.index,
+        `${relPath}: public.set_updated_at() (offset ${fnMatch.index}) must appear before trigger call (offset ${trigMatch.index})`,
+      );
+    }
+    assert.ok(triggerCount > 0, `${relPath} should reference public.set_updated_at() in triggers`);
+  }
+});
+
+test('DEF-13: schema.sql and Phase 3 migration enforce trigger integrity, calendar link validation, and legacy table hardening', async () => {
+  const sqlFiles = [
+    'supabase/schema.sql',
+    'supabase/migrations/20261128_phase3_hardening.sql',
+  ];
+
+  for (const relPath of sqlFiles) {
+    const sql = await fs.readFile(path.resolve(process.cwd(), relPath), 'utf-8');
+
+    // 1. set_updated_at function must be defined with search_path = ''
+    const fnMatch = /create\s+or\s+replace\s+function\s+public\.set_updated_at\s*\(/i.exec(sql);
+    assert.ok(fnMatch, `${relPath} must define public.set_updated_at()`);
+    assert.match(
+      sql,
+      /create\s+or\s+replace\s+function\s+public\.set_updated_at\s*\([\s\S]*?set\s+search_path\s*=\s*''/i,
+      `${relPath} must set search_path = '' on public.set_updated_at()`,
+    );
+
+    // 2. Updated_at triggers must exist for workspace_profiles, brands, and brand_strategy_modules
+    assert.match(sql, /trg_workspace_profiles_updated_at/i, `${relPath} must define trg_workspace_profiles_updated_at`);
+    assert.match(sql, /trg_brands_updated_at/i, `${relPath} must define trg_brands_updated_at`);
+    assert.match(sql, /trg_brand_strategy_modules_updated_at/i, `${relPath} must define trg_brand_strategy_modules_updated_at`);
+
+    // 3. Explicit revocation from anon
+    assert.match(sql, /revoke\s+all\s+on\s+(?:table\s+)?public\.workspace_profiles\s+from\s+anon/i, `${relPath} must revoke workspace_profiles from anon`);
+    assert.match(sql, /revoke\s+all\s+on\s+(?:table\s+)?public\.brands\s+from\s+anon/i, `${relPath} must revoke brands from anon`);
+    assert.match(sql, /revoke\s+all\s+on\s+(?:table\s+)?public\.brand_strategy_modules\s+from\s+anon/i, `${relPath} must revoke brand_strategy_modules from anon`);
+
+    // 4. validate_content_asset_calendar_link checks:
+    // a) calendar_item_id without calendar_id
+    assert.match(
+      sql,
+      /new\.calendar_item_id\s+is\s+not\s+null\s+and\s+new\.calendar_id\s+is\s+null/i,
+      `${relPath} must reject calendar_item_id without calendar_id`,
+    );
+    // b) calendar_id existence when calendar_item_id is null
+    assert.match(
+      sql,
+      /new\.calendar_id\s+is\s+not\s+null\s+and\s+new\.calendar_item_id\s+is\s+null/i,
+      `${relPath} must validate calendar_id existence when calendar_item_id is null`,
+    );
+    // c) calendar_id and calendar_item_id match in content_calendar_items
+    assert.match(
+      sql,
+      /new\.calendar_id\s+is\s+not\s+null\s+and\s+new\.calendar_item_id\s+is\s+not\s+null/i,
+      `${relPath} must validate calendar_item_id and calendar_id match`,
+    );
+  }
+});
+
+test('DEF-15: LocalJsonStorageRepository strictly enforces brand and activity isolation across distinct users', async () => {
+  const tmpDir = path.resolve(process.cwd(), '.data', `test-isolation-${Date.now()}`);
+  await fs.mkdir(tmpDir, { recursive: true });
+
+  try {
+    const user1Repo = new LocalJsonStorageRepository('user-isolation-1', 'user1@example.com', tmpDir);
+    const user2Repo = new LocalJsonStorageRepository('user-isolation-2', 'user2@example.com', tmpDir);
+
+    // User 1 creates Brand Alpha
+    const brand1 = await user1Repo.createBrand({
+      brandName: 'Brand Alpha',
+      businessDescription: 'Alpha description',
+      industry: 'Technology',
+      productsOrServices: 'Software',
+      targetMarket: 'B2B',
+      primaryLocation: 'Global',
+    });
+
+    // User 2 creates Brand Beta
+    const brand2 = await user2Repo.createBrand({
+      brandName: 'Brand Beta',
+      businessDescription: 'Beta description',
+      industry: 'Healthcare',
+      productsOrServices: 'Medical equipment',
+      targetMarket: 'Clinics',
+      primaryLocation: 'Europe',
+    });
+
+    // 1. listBrands is strictly isolated per userId
+    const user1Brands = await user1Repo.listBrands();
+    assert.equal(user1Brands.length, 1);
+    assert.equal(user1Brands[0].id, brand1.id);
+    assert.equal(user1Brands[0].brandName, 'Brand Alpha');
+
+    const user2Brands = await user2Repo.listBrands();
+    assert.equal(user2Brands.length, 1);
+    assert.equal(user2Brands[0].id, brand2.id);
+    assert.equal(user2Brands[0].brandName, 'Brand Beta');
+
+    // 2. getBrand does not leak cross-user brands
+    const crossFetch1 = await user1Repo.getBrand(brand2.id);
+    assert.equal(crossFetch1, null, 'User 1 must not be able to get User 2 brand');
+
+    const crossFetch2 = await user2Repo.getBrand(brand1.id);
+    assert.equal(crossFetch2, null, 'User 2 must not be able to get User 1 brand');
+
+    // 3. updateBrand rejects cross-user modification
+    const crossUpdate = await user2Repo.updateBrand(brand1.id, {
+      brandName: 'HACKED BRAND ALPHA',
+      businessDescription: 'Hacked',
+      industry: 'None',
+      productsOrServices: 'None',
+      targetMarket: 'None',
+      primaryLocation: 'None',
+    });
+    assert.equal(crossUpdate, null, 'User 2 must not be able to update User 1 brand');
+
+    const brand1After = await user1Repo.getBrand(brand1.id);
+    assert.equal(brand1After?.brandName, 'Brand Alpha', 'Brand 1 must remain untouched');
+
+    // 4. deleteBrand rejects cross-user deletion
+    const crossDelete = await user2Repo.deleteBrand(brand1.id);
+    assert.equal(crossDelete, false, 'User 2 must not be able to delete User 1 brand');
+
+    const brand1StillExists = await user1Repo.getBrand(brand1.id);
+    assert.ok(brand1StillExists, 'Brand 1 must still exist');
+
+    // 5. listActivities is strictly isolated per userId
+    const user1Activities = await user1Repo.listActivities();
+    assert.ok(user1Activities.length > 0);
+    assert.ok(user1Activities.every((a) => a.userId === 'user-isolation-1'));
+
+    const user2Activities = await user2Repo.listActivities();
+    assert.ok(user2Activities.length > 0);
+    assert.ok(user2Activities.every((a) => a.userId === 'user-isolation-2'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('Phase 4B SQL migration and schema.sql enforce SECURITY INVOKER, search_path, auth.uid(), least-privilege grants, triggers, and RPCs', async () => {
+  const migrationSql = await fs.readFile(
+    path.resolve(process.cwd(), 'supabase/migrations/20261129_phase4b_transactional_integrity.sql'),
+    'utf-8',
+  );
+  const schemaSql = await fs.readFile(
+    path.resolve(process.cwd(), 'supabase/schema.sql'),
+    'utf-8',
+  );
+
+  const requiredFunctions = [
+    'validate_content_calendar_item_date_window',
+    'validate_content_calendar_date_range_change',
+    'replace_content_calendar_batch',
+    'create_content_asset_tx',
+    'update_content_asset_tx',
+    'create_content_asset_version_tx',
+    'delete_content_asset_tx',
+  ];
+
+  const requiredRpcSignatures = [
+    'public.replace_content_calendar_batch(uuid, uuid, jsonb, integer, text)',
+    'public.create_content_asset_tx(uuid, jsonb)',
+    'public.update_content_asset_tx(uuid, uuid, jsonb)',
+    'public.create_content_asset_version_tx(uuid, uuid, jsonb)',
+    'public.delete_content_asset_tx(uuid, uuid)',
+  ];
+
+  for (const sql of [migrationSql, schemaSql]) {
+    assert.doesNotMatch(sql, /\bsecurity\s+definer\b/i, 'Phase 4B functions must never use SECURITY DEFINER');
+
+    for (const fnName of requiredFunctions) {
+      const fnRegex = new RegExp(
+        `create\\s+or\\s+replace\\s+function\\s+public\\.${fnName}\\s*\\([\\s\\S]*?security\\s+invoker[\\s\\S]*?set\\s+search_path\\s*=\\s*''`,
+        'i',
+      );
+      assert.match(sql, fnRegex, `${fnName} must use SECURITY INVOKER and SET search_path = ''`);
+    }
+
+    assert.match(sql, /trg_content_calendar_items_validate_date_window/i);
+    assert.match(sql, /trg_content_calendars_validate_date_range/i);
+    assert.match(sql, /v_uid\s+uuid\s*:=\s*auth\.uid\(\)/i);
+    assert.match(sql, /idx_content_calendar_items_operation_id/i);
+
+    for (const sig of requiredRpcSignatures) {
+      const escapedSig = sig.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.match(
+        sql,
+        new RegExp(`revoke\\s+all\\s+on\\s+function\\s+${escapedSig}\\s+from\\s+public,\\s*anon`, 'i'),
+        `Must revoke ${sig} from public and anon`,
+      );
+      assert.match(
+        sql,
+        new RegExp(`grant\\s+execute\\s+on\\s+function\\s+${escapedSig}\\s+to\\s+authenticated`, 'i'),
+        `Must grant execute on ${sig} to authenticated`,
+      );
+    }
+  }
+
+  // Confirm content_asset_versions remains strictly append-only in schema.sql
+  assert.match(schemaSql, /grant select, insert on public\.content_asset_versions to authenticated/i);
+  assert.doesNotMatch(schemaSql, /grant select, insert, update, delete on public\.content_asset_versions to authenticated/i);
+
+  // Confirm no service_role references exist anywhere in application server/client code
+  const serverStorage = await fs.readFile(path.resolve(process.cwd(), 'server/storage.ts'), 'utf-8');
+  const serverApi = await fs.readFile(path.resolve(process.cwd(), 'server/apiApp.ts'), 'utf-8');
+  assert.doesNotMatch(serverStorage, /service_role/i);
+  assert.doesNotMatch(serverApi, /service_role/i);
+});
+
+test('Phase 4B SupabaseStorageRepository calendar batch replacement uses atomic replace_content_calendar_batch RPC with retry idempotency and zero standalone DELETE', async () => {
+  const originalFetch = globalThis.fetch;
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const brandId = '22222222-2222-4222-8222-222222222222';
+  const foreignBrandId = '33333333-3333-4333-8333-333333333333';
+  const calId = '44444444-4444-4444-8444-444444444444';
+
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  let simulateRpcFailure: 'none' | 'pg_500' | 'pg_23514' = 'none';
+  let calendarUpdatedAt = '2026-11-28T00:00:00.000Z';
+
+  let itemSeq = 1;
+  let storedItems: Array<Record<string, unknown>> = [
+    {
+      id: '55555555-5555-4555-8555-555555555500',
+      user_id: ownerId,
+      brand_id: brandId,
+      calendar_id: calId,
+      scheduled_date: '2026-12-01',
+      suggested_time: '09:00 AM',
+      platform: 'LinkedIn',
+      title: 'Original Batch 0 Entry',
+      content_pillar: 'Positioning',
+      content_theme: '',
+      content_format: 'Post',
+      content_series: '',
+      target_audience: 'Founders',
+      audience_pain_point: '',
+      content_objective: 'Authority',
+      related_marketing_objective: '',
+      core_message: 'Original message',
+      suggested_angle: '',
+      intended_cta: '',
+      relevant_kpi: '',
+      production_notes: '',
+      workflow_status: 'planned',
+      batch_index: 0,
+      source: 'ai_generated',
+      sort_order: 0,
+      operation_id: null,
+      created_at: '2026-11-28T00:00:00.000Z',
+      updated_at: '2026-11-28T00:00:00.000Z',
+    },
+    {
+      id: '55555555-5555-4555-8555-555555555501',
+      user_id: ownerId,
+      brand_id: brandId,
+      calendar_id: calId,
+      scheduled_date: '2026-12-10',
+      suggested_time: '09:00 AM',
+      platform: 'LinkedIn',
+      title: 'Batch 1 Entry Preserved',
+      content_pillar: 'Systems',
+      content_theme: '',
+      content_format: 'Essay',
+      content_series: '',
+      target_audience: 'Founders',
+      audience_pain_point: '',
+      content_objective: 'Trust',
+      related_marketing_objective: '',
+      core_message: 'Keep me intact',
+      suggested_angle: '',
+      intended_cta: '',
+      relevant_kpi: '',
+      production_notes: '',
+      workflow_status: 'planned',
+      batch_index: 1,
+      source: 'ai_generated',
+      sort_order: 0,
+      operation_id: null,
+      created_at: '2026-11-28T00:00:00.000Z',
+      updated_at: '2026-11-28T00:00:00.000Z',
+    },
+  ];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    calls.push({ url, method, body });
+
+    if (url.includes(`brands?id=eq.${encodeURIComponent(brandId)}`) && method === 'GET') {
+      return new Response(
+        JSON.stringify([
+          {
+            id: brandId,
+            user_id: ownerId,
+            brand_name: 'Solstice Health',
+            business_description: 'Preventive care.',
+            industry: 'Health',
+            products_or_services: 'Care',
+            target_market: 'Adults',
+            primary_location: 'Austin',
+            module_statuses: {},
+            content_pieces_count: 0,
+            pending_approvals_count: 0,
+            created_at: '2026-11-28T00:00:00.000Z',
+            updated_at: '2026-11-28T00:00:00.000Z',
+            last_accessed_at: '2026-11-28T00:00:00.000Z',
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes(`brands?id=eq.${encodeURIComponent(foreignBrandId)}`) && method === 'GET') {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+
+    if (url.includes('/rest/v1/content_calendars?') && method === 'GET') {
+      return new Response(
+        JSON.stringify([
+          {
+            id: calId,
+            user_id: ownerId,
+            brand_id: brandId,
+            name: 'Dec 2026 Calendar',
+            start_date: '2026-12-01',
+            end_date: '2026-12-30',
+            duration_days: 30,
+            status: 'generating',
+            settings: {},
+            updated_at: calendarUpdatedAt,
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/rest/v1/rpc/replace_content_calendar_batch') && method === 'POST') {
+      if (simulateRpcFailure === 'pg_500') {
+        return new Response(
+          JSON.stringify({ code: 'XX000', message: 'relation "content_calendar_items" pg_catalog failure' }),
+          { status: 500 },
+        );
+      }
+      if (simulateRpcFailure === 'pg_23514') {
+        return new Response(
+          JSON.stringify({
+            code: '23514',
+            message: 'Scheduled date (2026-12-31) must fall within calendar window (2026-12-01 to 2026-12-30)',
+          }),
+          { status: 400 },
+        );
+      }
+      const args = JSON.parse(body ?? '{}') as {
+        p_brand_id: string;
+        p_calendar_id: string;
+        p_items: Array<Record<string, unknown>>;
+        p_replace_batch_index: number | null;
+        p_operation_id: string | null;
+      };
+      if (args.p_operation_id) {
+        const existingOpRows = storedItems.filter((r) => r.operation_id === args.p_operation_id);
+        if (existingOpRows.length > 0) {
+          return new Response(JSON.stringify(existingOpRows), { status: 200 });
+        }
+      }
+      if (args.p_replace_batch_index !== null) {
+        storedItems = storedItems.filter((r) => r.batch_index !== args.p_replace_batch_index);
+      }
+      const now = '2026-11-29T12:00:00.000Z';
+      calendarUpdatedAt = now;
+      const inserted = args.p_items.map((item, idx) => ({
+        id: `55555555-5555-4555-8555-55555555560${itemSeq++}`,
+        user_id: ownerId,
+        brand_id: args.p_brand_id,
+        calendar_id: args.p_calendar_id,
+        scheduled_date: item.scheduled_date,
+        suggested_time: item.suggested_time ?? '',
+        platform: item.platform,
+        title: item.title,
+        content_pillar: item.content_pillar ?? '',
+        content_theme: item.content_theme ?? '',
+        content_format: item.content_format ?? '',
+        content_series: item.content_series ?? '',
+        target_audience: item.target_audience ?? '',
+        audience_pain_point: item.audience_pain_point ?? '',
+        content_objective: item.content_objective ?? '',
+        related_marketing_objective: item.related_marketing_objective ?? '',
+        core_message: item.core_message ?? '',
+        suggested_angle: item.suggested_angle ?? '',
+        intended_cta: item.intended_cta ?? '',
+        relevant_kpi: item.relevant_kpi ?? '',
+        production_notes: item.production_notes ?? '',
+        workflow_status: item.workflow_status ?? 'planned',
+        batch_index: args.p_replace_batch_index ?? item.batch_index ?? null,
+        source: item.source ?? 'ai_generated',
+        sort_order: item.sort_order ?? idx,
+        operation_id: args.p_operation_id,
+        created_at: now,
+        updated_at: now,
+      }));
+      storedItems.push(...inserted);
+      return new Response(JSON.stringify(inserted), { status: 200 });
+    }
+
+    return new Response('Unexpected REST call', { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const repo = new SupabaseStorageRepository(
+      'https://example.supabase.co',
+      'anon-key',
+      'owner-jwt',
+      ownerId,
+      'owner@example.com',
+    );
+
+    // 1. Pre-RPC validation rejects empty items, invalid dates, out-of-window dates, invalid replaceBatchIndex, mismatched batchIndex, foreign brand
+    await assert.rejects(
+      () => repo.createContentCalendarItems(brandId, calId, [], 0),
+      CalendarValidationError,
+    );
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItems(brandId, calId, [
+          {
+            scheduledDate: '2026-11-30',
+            platform: 'LinkedIn',
+            title: 'One day early',
+            contentPillar: 'P',
+            contentFormat: 'F',
+            targetAudience: 'A',
+            contentObjective: 'O',
+            coreMessage: 'M',
+          },
+        ]),
+      /calendar window/i,
+    );
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItems(brandId, calId, [
+          {
+            scheduledDate: '2026-12-02',
+            platform: 'LinkedIn',
+            title: 'Negative batch',
+            contentPillar: 'P',
+            contentFormat: 'F',
+            targetAudience: 'A',
+            contentObjective: 'O',
+            coreMessage: 'M',
+          },
+        ], -1),
+      /non-negative integer/i,
+    );
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItems(
+          brandId,
+          calId,
+          [
+            {
+              scheduledDate: '2026-12-02',
+              platform: 'LinkedIn',
+              title: 'Mismatched batch index',
+              contentPillar: 'P',
+              contentFormat: 'F',
+              targetAudience: 'A',
+              contentObjective: 'O',
+              coreMessage: 'M',
+              batchIndex: 2,
+            },
+          ],
+          0,
+        ),
+      /must match replaceBatchIndex/i,
+    );
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItems(foreignBrandId, calId, [
+          {
+            scheduledDate: '2026-12-02',
+            platform: 'LinkedIn',
+            title: 'Foreign brand',
+            contentPillar: 'P',
+            contentFormat: 'F',
+            targetAudience: 'A',
+            contentObjective: 'O',
+            coreMessage: 'M',
+          },
+        ]),
+      BrandAccessError,
+    );
+
+    // 2. Simulated RPC failure preserves original Batch 0 and Batch 1 items cleanly
+    simulateRpcFailure = 'pg_500';
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItems(
+          brandId,
+          calId,
+          [
+            {
+              scheduledDate: '2026-12-02',
+              platform: 'LinkedIn',
+              title: 'Should roll back',
+              contentPillar: 'P',
+              contentFormat: 'F',
+              targetAudience: 'A',
+              contentObjective: 'O',
+              coreMessage: 'M',
+              batchIndex: 0,
+            },
+          ],
+          0,
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.doesNotMatch(err.message, /pg_catalog|relation/i);
+        return true;
+      },
+    );
+    assert.equal(storedItems.length, 2);
+    assert.equal(storedItems[0].title, 'Original Batch 0 Entry');
+
+    simulateRpcFailure = 'pg_23514';
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItems(
+          brandId,
+          calId,
+          [
+            {
+              scheduledDate: '2026-12-02',
+              platform: 'LinkedIn',
+              title: 'Server trigger error mapping',
+              contentPillar: 'P',
+              contentFormat: 'F',
+              targetAudience: 'A',
+              contentObjective: 'O',
+              coreMessage: 'M',
+              batchIndex: 0,
+            },
+          ],
+          0,
+        ),
+      CalendarValidationError,
+    );
+
+    // 3. Valid atomic batch replacement + operationId idempotency retry
+    simulateRpcFailure = 'none';
+    const firstResult = await repo.createContentCalendarItems(
+      brandId,
+      calId,
+      [
+        {
+          scheduledDate: '2026-12-01',
+          platform: 'LinkedIn',
+          title: 'Replaced Batch 0 Entry',
+          contentPillar: 'Positioning',
+          contentFormat: 'Carousel',
+          targetAudience: 'Founders',
+          contentObjective: 'Authority',
+          coreMessage: 'New message',
+          batchIndex: 0,
+        },
+      ],
+      0,
+      'batch-op-001',
+    );
+    assert.equal(firstResult.length, 1);
+    assert.equal(firstResult[0].title, 'Replaced Batch 0 Entry');
+    assert.equal(storedItems.length, 2);
+    assert.equal(storedItems.some((r) => r.title === 'Batch 1 Entry Preserved'), true);
+    assert.equal(storedItems.some((r) => r.title === 'Original Batch 0 Entry'), false);
+
+    // Retry with identical operationId returns existing rows without duplicating
+    const retryResult = await repo.createContentCalendarItems(
+      brandId,
+      calId,
+      [
+        {
+          scheduledDate: '2026-12-01',
+          platform: 'LinkedIn',
+          title: 'Replaced Batch 0 Entry',
+          contentPillar: 'Positioning',
+          contentFormat: 'Carousel',
+          targetAudience: 'Founders',
+          contentObjective: 'Authority',
+          coreMessage: 'New message',
+          batchIndex: 0,
+        },
+      ],
+      0,
+      'batch-op-001',
+    );
+    assert.equal(retryResult.length, 1);
+    assert.equal(retryResult[0].id, firstResult[0].id);
+    assert.equal(storedItems.length, 2);
+
+    // 4. Verify ZERO standalone DELETE or direct POST on /rest/v1/content_calendar_items ever occurred
+    assert.equal(
+      calls.some((c) => c.url.includes('/rest/v1/content_calendar_items') && c.method === 'DELETE'),
+      false,
+    );
+    assert.equal(
+      calls.some((c) => c.url.includes('/rest/v1/content_calendar_items') && c.method === 'POST'),
+      false,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 4B SupabaseStorageRepository Content Studio mutations use transactional RPCs with failure atomicity and no split REST mutations', async () => {
+  const originalFetch = globalThis.fetch;
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const brandId = '22222222-2222-4222-8222-222222222222';
+  const foreignBrandId = '33333333-3333-4333-8333-333333333333';
+  const assetId = '66666666-6666-4666-8666-666666666666';
+
+  const calls: Array<{ url: string; method: string; body?: string }> = [];
+  let forceRpcError: 'none' | 'not_owner' | 'validation' | 'server' = 'none';
+  let assetRow: Record<string, unknown> | null = null;
+  let versionRows: Array<Record<string, unknown>> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    calls.push({ url, method, body });
+
+    if (forceRpcError === 'not_owner') {
+      return new Response(JSON.stringify({ code: 'P0002', message: 'Brand not found or access denied.' }), {
+        status: 404,
+      });
+    }
+    if (forceRpcError === 'validation') {
+      return new Response(
+        JSON.stringify({ code: '23514', message: 'Linked content calendar does not belong to this brand.' }),
+        { status: 400 },
+      );
+    }
+    if (forceRpcError === 'server') {
+      return new Response(
+        JSON.stringify({ code: 'XX000', message: 'relation "content_asset_versions" constraint failed' }),
+        { status: 500 },
+      );
+    }
+
+    if (url.endsWith('/rest/v1/rpc/create_content_asset_tx') && method === 'POST') {
+      const args = JSON.parse(body ?? '{}') as { p_brand_id: string; p_payload: Record<string, unknown> };
+      if (args.p_brand_id !== brandId) {
+        return new Response(JSON.stringify({ code: 'P0002', message: 'Brand not found or access denied.' }), { status: 404 });
+      }
+      const now = '2026-11-29T12:00:00.000Z';
+      assetRow = {
+        id: assetId,
+        user_id: ownerId,
+        brand_id: brandId,
+        calendar_id: args.p_payload.calendar_id ?? null,
+        calendar_item_id: args.p_payload.calendar_item_id ?? null,
+        title: args.p_payload.title,
+        platform: args.p_payload.platform,
+        format_category: args.p_payload.format_category,
+        format_label: args.p_payload.format_label ?? '',
+        content_pillar: args.p_payload.content_pillar ?? '',
+        content_theme: args.p_payload.content_theme ?? '',
+        target_audience: args.p_payload.target_audience ?? '',
+        content_objective: args.p_payload.content_objective ?? '',
+        tone_of_voice: args.p_payload.tone_of_voice ?? '',
+        content_length: args.p_payload.content_length ?? 'medium',
+        scheduled_date: args.p_payload.scheduled_date ?? null,
+        workflow_status: args.p_payload.workflow_status ?? 'draft',
+        source: args.p_payload.source ?? 'ai_generated',
+        current_version_number: 1,
+        approved_version_number: null,
+        approved_at: null,
+        published_at: null,
+        body: args.p_payload.body,
+        generation_options: args.p_payload.generation_options,
+        handoff_snapshot: args.p_payload.handoff_snapshot ?? null,
+        prompt_id: args.p_payload.prompt_id ?? null,
+        prompt_version: args.p_payload.prompt_version ?? null,
+        model: args.p_payload.model ?? null,
+        generated_at: args.p_payload.generated_at ?? null,
+        created_at: now,
+        updated_at: now,
+      };
+      const ver = {
+        id: '77777777-7777-4777-8777-777777777701',
+        user_id: ownerId,
+        brand_id: brandId,
+        asset_id: assetId,
+        version_number: 1,
+        title: assetRow.title,
+        body: assetRow.body,
+        change_summary: args.p_payload.change_summary ?? 'Initial draft created',
+        action_type: args.p_payload.action_type ?? 'initial',
+        source: assetRow.source,
+        prompt_id: assetRow.prompt_id,
+        prompt_version: assetRow.prompt_version,
+        model: assetRow.model,
+        created_at: now,
+      };
+      versionRows = [ver];
+      return new Response(JSON.stringify({ asset: assetRow, versions: versionRows }), { status: 200 });
+    }
+
+    if (url.endsWith('/rest/v1/rpc/update_content_asset_tx') && method === 'POST') {
+      const args = JSON.parse(body ?? '{}') as { p_asset_id: string; p_patch: Record<string, unknown> };
+      if (!assetRow || args.p_asset_id !== assetId) {
+        return new Response(JSON.stringify(null), { status: 200 });
+      }
+      const now = '2026-11-29T12:05:00.000Z';
+      const nextStatus = (args.p_patch.workflow_status as string | undefined) ?? String(assetRow.workflow_status);
+      const nextVer = args.p_patch.body ? Number(assetRow.current_version_number) + 1 : Number(assetRow.current_version_number);
+      if (args.p_patch.body) {
+        versionRows.unshift({
+          id: `77777777-7777-4777-8777-77777777770${nextVer}`,
+          user_id: ownerId,
+          brand_id: brandId,
+          asset_id: assetId,
+          version_number: nextVer,
+          title: (args.p_patch.title as string | undefined) ?? assetRow.title,
+          body: args.p_patch.body,
+          change_summary: (args.p_patch.change_summary as string | undefined) ?? 'Updated',
+          action_type: (args.p_patch.action_type as string | undefined) ?? 'manual_edit',
+          source: 'edited_ai',
+          created_at: now,
+        });
+      }
+      assetRow = {
+        ...assetRow,
+        ...args.p_patch,
+        workflow_status: nextStatus,
+        current_version_number: nextVer,
+        approved_at: nextStatus === 'approved' ? now : assetRow.approved_at,
+        approved_version_number: nextStatus === 'approved' ? nextVer : assetRow.approved_version_number,
+        updated_at: now,
+      };
+      return new Response(JSON.stringify({ asset: assetRow, versions: versionRows }), { status: 200 });
+    }
+
+    if (url.endsWith('/rest/v1/rpc/create_content_asset_version_tx') && method === 'POST') {
+      const args = JSON.parse(body ?? '{}') as { p_asset_id: string; p_input: Record<string, unknown> };
+      if (!assetRow || args.p_asset_id !== assetId) {
+        return new Response(JSON.stringify(null), { status: 200 });
+      }
+      const nextVer = Number(assetRow.current_version_number) + 1;
+      const now = '2026-11-29T12:10:00.000Z';
+      versionRows.unshift({
+        id: `77777777-7777-4777-8777-77777777770${nextVer}`,
+        user_id: ownerId,
+        brand_id: brandId,
+        asset_id: assetId,
+        version_number: nextVer,
+        title: (args.p_input.title as string | undefined) ?? assetRow.title,
+        body: args.p_input.body,
+        change_summary: (args.p_input.change_summary as string | undefined) ?? `Version ${nextVer} saved`,
+        action_type: (args.p_input.action_type as string | undefined) ?? 'refinement',
+        source: (args.p_input.source as string | undefined) ?? 'edited_ai',
+        created_at: now,
+      });
+      assetRow = {
+        ...assetRow,
+        current_version_number: nextVer,
+        body: args.p_input.body,
+        workflow_status: 'in_progress',
+        updated_at: now,
+      };
+      return new Response(JSON.stringify({ asset: assetRow, versions: versionRows }), { status: 200 });
+    }
+
+    if (url.endsWith('/rest/v1/rpc/delete_content_asset_tx') && method === 'POST') {
+      const args = JSON.parse(body ?? '{}') as { p_asset_id: string };
+      if (!assetRow || args.p_asset_id !== assetId) {
+        return new Response(JSON.stringify(false), { status: 200 });
+      }
+      assetRow = null;
+      versionRows = [];
+      return new Response(JSON.stringify(true), { status: 200 });
+    }
+
+    return new Response('Unexpected direct table call', { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const repo = new SupabaseStorageRepository(
+      'https://example.supabase.co',
+      'anon-key',
+      'owner-jwt',
+      ownerId,
+      'owner@example.com',
+    );
+    const validBody = {
+      hook: 'Hook line',
+      alternativeHooks: [],
+      mainCopy: 'Main body copy',
+      cta: 'Reply YES',
+      hashtags: ['#B2B'],
+      visualDirection: '',
+      carouselSlides: [],
+      videoScript: null,
+      articleSections: [],
+      adaptationNotes: '',
+      suppliedFactsUsed: [],
+      missingContextNotes: [],
+      researchCaveat: '',
+    };
+
+    // 1. Simulated RPC failure leaves zero orphaned records and sanitizes SQL/relation internals
+    forceRpcError = 'server';
+    await assert.rejects(
+      () =>
+        repo.createContentAsset(brandId, {
+          title: 'Should Roll Back',
+          platform: 'LinkedIn',
+          formatCategory: 'social_post',
+          body: validBody,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.doesNotMatch(err.message, /relation|constraint|content_asset_versions/i);
+        return true;
+      },
+    );
+    assert.equal(assetRow, null);
+    assert.equal(versionRows.length, 0);
+
+    forceRpcError = 'validation';
+    await assert.rejects(
+      () =>
+        repo.createContentAsset(brandId, {
+          title: 'Bad Calendar Link',
+          platform: 'LinkedIn',
+          formatCategory: 'social_post',
+          body: validBody,
+        }),
+      ContentAssetValidationError,
+    );
+
+    forceRpcError = 'not_owner';
+    await assert.rejects(
+      () =>
+        repo.createContentAsset(foreignBrandId, {
+          title: 'Foreign Brand',
+          platform: 'LinkedIn',
+          formatCategory: 'social_post',
+          body: validBody,
+        }),
+      BrandAccessError,
+    );
+
+    // 2. Full create -> approve -> update -> createVersion -> delete via RPCs only
+    forceRpcError = 'none';
+    const created = await repo.createContentAsset(brandId, {
+      title: 'Executive Briefing',
+      platform: 'LinkedIn',
+      formatCategory: 'social_post',
+      body: validBody,
+    });
+    assert.equal(created.currentVersionNumber, 1);
+    assert.equal(created.versions.length, 1);
+
+    const approved = await repo.updateContentAsset(brandId, assetId, { workflowStatus: 'approved' });
+    assert.equal(approved?.workflowStatus, 'approved');
+    assert.ok(approved?.approvedAt);
+
+    const refined = await repo.createContentAssetVersion(brandId, assetId, {
+      body: { ...validBody, hook: 'Refined hook v2' },
+      changeSummary: 'Clarity pass',
+    });
+    assert.equal(refined?.currentVersionNumber, 2);
+    assert.equal(refined?.workflowStatus, 'in_progress');
+    assert.equal(refined?.versions.length, 2);
+
+    assert.equal(await repo.deleteContentAsset(brandId, assetId), true);
+    assert.equal(await repo.deleteContentAsset(brandId, assetId), false);
+
+    // 3. Verify NO split writes to content_assets, content_asset_versions, brands, or brand_activities happened
+    assert.equal(
+      calls.some((c) => !c.url.includes('/rest/v1/rpc/')),
+      false,
+      'All Content Studio mutations must execute strictly via transactional RPCs',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Phase 4B DEF-09 & DEF-07: partial calendar date-update validation and calendar item date-window validation across Supabase and LocalJson repositories', async () => {
+  // Part A: LocalJsonStorageRepository
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brandflow-phase4b-local-'));
+  try {
+    const repo = new LocalJsonStorageRepository('user-owner', 'owner@example.com', tempDir);
+    const otherRepo = new LocalJsonStorageRepository('user-other', 'other@example.com', tempDir);
+    const brand = await repo.createBrand(makeBrandInput());
+    const cal1 = await repo.createContentCalendar(brand.id, {
+      name: 'February Leap Calendar',
+      startDate: '2024-02-01',
+      endDate: '2024-02-29',
+      durationDays: 29,
+      status: 'draft',
+      settings: {
+        startDate: '2024-02-01',
+        durationDays: 29,
+        selectedPlatforms: ['LinkedIn'],
+        postsPerWeek: 3,
+        postingFrequencyLabel: '3 posts/week',
+        preferredPostingDays: ['Monday', 'Wednesday', 'Friday'],
+        preferredPostingTime: '09:00 AM',
+        campaignObjectiveFocus: '',
+        contentMixPreference: '',
+        teamCapacityNote: '',
+        specialDatesOrConstraints: '',
+      },
+    });
+    const cal2 = await repo.createContentCalendar(brand.id, {
+      name: 'March Calendar',
+      startDate: '2024-03-01',
+      endDate: '2024-03-30',
+      durationDays: 30,
+      status: 'draft',
+      settings: {
+        startDate: '2024-03-01',
+        durationDays: 30,
+        selectedPlatforms: ['LinkedIn'],
+        postsPerWeek: 3,
+        postingFrequencyLabel: '3 posts/week',
+        preferredPostingDays: ['Monday', 'Wednesday', 'Friday'],
+        preferredPostingTime: '09:00 AM',
+        campaignObjectiveFocus: '',
+        contentMixPreference: '',
+        teamCapacityNote: '',
+        specialDatesOrConstraints: '',
+      },
+    });
+
+    // Partial startDate-only & endDate-only inversions rejected
+    await assert.rejects(
+      () => repo.updateContentCalendar(brand.id, cal1.id, { startDate: '2024-03-01' }),
+      /cannot be earlier/i,
+    );
+    await assert.rejects(
+      () => repo.updateContentCalendar(brand.id, cal1.id, { endDate: '2024-01-31' }),
+      /cannot be earlier/i,
+    );
+
+    // Valid partial date updates succeed (including equal boundary)
+    const narrowedStart = await repo.updateContentCalendar(brand.id, cal1.id, { startDate: '2024-02-05' });
+    assert.equal(narrowedStart?.startDate, '2024-02-05');
+    const restoredStart = await repo.updateContentCalendar(brand.id, cal1.id, { startDate: '2024-02-01' });
+    assert.equal(restoredStart?.startDate, '2024-02-01');
+
+    // Boundary dates (startDate & leap-day endDate 2024-02-29) accepted; +/- 1 day rejected
+    const startBoundary = await repo.createContentCalendarItem(brand.id, cal1.id, {
+      scheduledDate: '2024-02-01',
+      platform: 'LinkedIn',
+      title: 'Start Boundary',
+      contentPillar: 'P',
+      contentFormat: 'F',
+      targetAudience: 'A',
+      contentObjective: 'O',
+      coreMessage: 'M',
+    });
+    const endBoundary = await repo.createContentCalendarItem(brand.id, cal1.id, {
+      scheduledDate: '2024-02-29',
+      platform: 'LinkedIn',
+      title: 'Leap End Boundary',
+      contentPillar: 'P',
+      contentFormat: 'F',
+      targetAudience: 'A',
+      contentObjective: 'O',
+      coreMessage: 'M',
+    });
+    assert.equal(startBoundary.scheduledDate, '2024-02-01');
+    assert.equal(endBoundary.scheduledDate, '2024-02-29');
+
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItem(brand.id, cal1.id, {
+          scheduledDate: '2024-01-31',
+          platform: 'LinkedIn',
+          title: 'Day Before',
+          contentPillar: 'P',
+          contentFormat: 'F',
+          targetAudience: 'A',
+          contentObjective: 'O',
+          coreMessage: 'M',
+        }),
+      /calendar window/i,
+    );
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItem(brand.id, cal1.id, {
+          scheduledDate: '2024-03-01',
+          platform: 'LinkedIn',
+          title: 'Day After',
+          contentPillar: 'P',
+          contentFormat: 'F',
+          targetAudience: 'A',
+          contentObjective: 'O',
+          coreMessage: 'M',
+        }),
+      /calendar window/i,
+    );
+    await assert.rejects(
+      () =>
+        repo.createContentCalendarItem(brand.id, cal1.id, {
+          scheduledDate: '2025-02-29',
+          platform: 'LinkedIn',
+          title: 'Non-leap year invalid',
+          contentPillar: 'P',
+          contentFormat: 'F',
+          targetAudience: 'A',
+          contentObjective: 'O',
+          coreMessage: 'M',
+        }),
+      /valid YYYY-MM-DD/i,
+    );
+
+    // Shrinking calendar window past existing items (2024-02-29) is rejected
+    await assert.rejects(
+      () => repo.updateContentCalendar(brand.id, cal1.id, { endDate: '2024-02-28' }),
+      /existing calendar items fall outside/i,
+    );
+
+    // PATCH changing scheduledDate out of window rejected; cross-calendar move validates against target calendar window
+    await assert.rejects(
+      () => repo.updateContentCalendarItem(brand.id, cal1.id, endBoundary.id, { scheduledDate: '2024-03-02' }),
+      /calendar window/i,
+    );
+    await assert.rejects(
+      () => repo.updateContentCalendarItem(brand.id, cal1.id, endBoundary.id, { calendarId: cal2.id }),
+      /calendar window/i,
+    );
+    const moved = await repo.updateContentCalendarItem(brand.id, cal1.id, endBoundary.id, {
+      calendarId: cal2.id,
+      scheduledDate: '2024-03-05',
+    });
+    assert.equal(moved?.calendarId, cal2.id);
+    assert.equal(moved?.scheduledDate, '2024-03-05');
+
+    // Cross-user rejected
+    await assert.rejects(
+      () => otherRepo.updateContentCalendar(brand.id, cal1.id, { name: 'Hijack' }),
+      BrandAccessError,
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+
+  // Part B: SupabaseStorageRepository partial update + item PATCH window validation
+  const originalFetch = globalThis.fetch;
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const brandId = '22222222-2222-4222-8222-222222222222';
+  const cal1Id = '44444444-4444-4444-8444-444444444441';
+  const cal2Id = '44444444-4444-4444-8444-444444444442';
+  const missingCalId = '44444444-4444-4444-8444-444444444499';
+  const itemId = '55555555-5555-4555-8555-555555555555';
+
+  let calPatchCount = 0;
+  let itemPatchCount = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+
+    if (url.includes(`brands?id=eq.${encodeURIComponent(brandId)}`) && method === 'GET') {
+      return new Response(
+        JSON.stringify([
+          {
+            id: brandId,
+            user_id: ownerId,
+            brand_name: 'Solstice Health',
+            business_description: 'Care',
+            industry: 'Health',
+            products_or_services: 'Panels',
+            target_market: 'Adults',
+            primary_location: 'Austin',
+            module_statuses: {},
+            created_at: '2026-11-28T00:00:00.000Z',
+            updated_at: '2026-11-28T00:00:00.000Z',
+            last_accessed_at: '2026-11-28T00:00:00.000Z',
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/rest/v1/content_calendars?') && method === 'GET') {
+      if (url.includes(`id=eq.${encodeURIComponent(missingCalId)}`)) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes(`id=eq.${encodeURIComponent(cal2Id)}`)) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: cal2Id,
+              user_id: ownerId,
+              brand_id: brandId,
+              name: 'Cal 2',
+              start_date: '2026-12-15',
+              end_date: '2027-01-13',
+              duration_days: 30,
+              status: 'draft',
+              settings: {},
+              created_at: '2026-11-28T00:00:00.000Z',
+              updated_at: '2026-11-28T00:00:00.000Z',
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            id: cal1Id,
+            user_id: ownerId,
+            brand_id: brandId,
+            name: 'Cal 1',
+            start_date: '2026-12-01',
+            end_date: '2026-12-30',
+            duration_days: 30,
+            status: 'draft',
+            settings: {},
+            created_at: '2026-11-28T00:00:00.000Z',
+            updated_at: '2026-11-28T00:00:00.000Z',
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/rest/v1/content_calendar_items?') && method === 'GET') {
+      return new Response(
+        JSON.stringify([
+          {
+            id: itemId,
+            user_id: ownerId,
+            brand_id: brandId,
+            calendar_id: cal1Id,
+            scheduled_date: '2026-12-10',
+            platform: 'LinkedIn',
+            title: 'Existing Item',
+            workflow_status: 'planned',
+            source: 'manual',
+            sort_order: 0,
+            created_at: '2026-11-28T00:00:00.000Z',
+            updated_at: '2026-11-28T00:00:00.000Z',
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/rest/v1/content_calendars?') && method === 'PATCH') {
+      calPatchCount += 1;
+      const patch = JSON.parse(body ?? '{}') as Record<string, unknown>;
+      return new Response(
+        JSON.stringify([
+          {
+            id: cal1Id,
+            user_id: ownerId,
+            brand_id: brandId,
+            name: 'Cal 1',
+            start_date: patch.start_date ?? '2026-12-01',
+            end_date: patch.end_date ?? '2026-12-30',
+            duration_days: 30,
+            status: 'draft',
+            settings: {},
+            created_at: '2026-11-28T00:00:00.000Z',
+            updated_at: '2026-11-29T12:00:00.000Z',
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    if (url.includes('/rest/v1/brands?') && method === 'PATCH') {
+      return new Response(null, { status: 204 });
+    }
+
+    if (url.includes('/rest/v1/content_calendar_items?') && method === 'PATCH') {
+      itemPatchCount += 1;
+      const patch = JSON.parse(body ?? '{}') as Record<string, unknown>;
+      return new Response(
+        JSON.stringify([
+          {
+            id: itemId,
+            user_id: ownerId,
+            brand_id: brandId,
+            calendar_id: patch.calendar_id ?? cal1Id,
+            scheduled_date: patch.scheduled_date ?? '2026-12-10',
+            platform: 'LinkedIn',
+            title: 'Existing Item',
+            workflow_status: 'planned',
+            source: 'manual',
+            sort_order: 0,
+            created_at: '2026-11-28T00:00:00.000Z',
+            updated_at: '2026-11-29T12:00:00.000Z',
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+
+    return new Response('Unexpected fetch', { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const repo = new SupabaseStorageRepository(
+      'https://example.supabase.co',
+      'anon-key',
+      'owner-jwt',
+      ownerId,
+      'owner@example.com',
+    );
+
+    // Partial date inversions blocked BEFORE sending PATCH
+    await assert.rejects(
+      () => repo.updateContentCalendar(brandId, cal1Id, { startDate: '2026-12-31' }),
+      /cannot be earlier/i,
+    );
+    await assert.rejects(
+      () => repo.updateContentCalendar(brandId, cal1Id, { endDate: '2026-11-30' }),
+      /cannot be earlier/i,
+    );
+    await assert.rejects(
+      () => repo.updateContentCalendar(brandId, cal1Id, { startDate: '2026-12-15', endDate: '2026-12-14' }),
+      /cannot be earlier/i,
+    );
+    // Shrinking window past item on 2026-12-10 blocked BEFORE PATCH
+    await assert.rejects(
+      () => repo.updateContentCalendar(brandId, cal1Id, { startDate: '2026-12-11' }),
+      /existing calendar items fall outside/i,
+    );
+    assert.equal(calPatchCount, 0);
+
+    // Missing calendar returns null cleanly
+    assert.equal(
+      await repo.updateContentCalendar(brandId, missingCalId, { startDate: '2026-12-02' }),
+      null,
+    );
+
+    // Valid partial endDate update succeeds
+    const validPartial = await repo.updateContentCalendar(brandId, cal1Id, { endDate: '2026-12-28' });
+    assert.equal(validPartial?.endDate, '2026-12-28');
+    assert.equal(calPatchCount, 1);
+
+    // Item PATCH outside current calendar window blocked BEFORE PATCH
+    await assert.rejects(
+      () => repo.updateContentCalendarItem(brandId, cal1Id, itemId, { scheduledDate: '2026-12-31' }),
+      /calendar window/i,
+    );
+    // Item PATCH moving to cal2 (2026-12-15..2027-01-13) while keeping scheduledDate 2026-12-10 blocked BEFORE PATCH
+    await assert.rejects(
+      () => repo.updateContentCalendarItem(brandId, cal1Id, itemId, { calendarId: cal2Id }),
+      /calendar window/i,
+    );
+    assert.equal(itemPatchCount, 0);
+
+    // Valid move to cal2 with in-range date succeeds
+    const movedSupabase = await repo.updateContentCalendarItem(brandId, cal1Id, itemId, {
+      calendarId: cal2Id,
+      scheduledDate: '2026-12-20',
+    });
+    assert.equal(movedSupabase?.calendarId, cal2Id);
+    assert.equal(movedSupabase?.scheduledDate, '2026-12-20');
+    assert.equal(itemPatchCount, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 
 

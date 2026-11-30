@@ -32,6 +32,7 @@ import { executeBrandPrompt } from '../../services/promptExecution';
 import { isClassifiedAiError } from '../../services/promptResponseParser';
 import { isUserCancelledError } from '../../services/apiResilience';
 import { buildContentStudioHandoffPayload } from '../../utils/contentCalendarLogic';
+import { VoiceTextarea } from '../voice';
 import {
   CONTENT_ASSET_FORMAT_CATEGORIES,
   CONTENT_LENGTH_OPTIONS,
@@ -44,9 +45,19 @@ import {
   computeStudioStats,
   createEmptyAssetBody,
   extractStudioApprovedContext,
+  fetchStudioWorkspaceSnapshot,
   getFormatCategoryLabel,
+  isAssetNotFoundError,
+  reconcileAssetsAfterUpsert,
+  reconcileStateAfterAssetMissingOrDeleted,
+  shouldProcessStudioHandoff,
   validateContentStudioHandoffPayload,
 } from '../../utils/contentStudioLogic';
+import {
+  buildContentStudioComposerSnapshot,
+  createBaselineSnapshot,
+  isSnapshotDirty,
+} from '../../utils/unsavedChanges';
 import { ContentStudioEditor } from './ContentStudioEditor';
 import { ContentStudioLibrary } from './ContentStudioLibrary';
 import { ConfirmDialog } from '../common/ConfirmDialog';
@@ -58,6 +69,16 @@ interface ContentStudioViewProps {
   onStudioChanged: () => void | Promise<void>;
   onToast: (type: 'success' | 'error', message: string) => void;
   onNavigateToSection: (section: WorkspaceSection) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onRequestConfirmDiscard?: (
+    onDiscard: () => void,
+    options?: {
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+    },
+  ) => void;
 }
 
 type StudioTab = 'studio' | 'library';
@@ -101,6 +122,8 @@ export function ContentStudioView({
   onStudioChanged,
   onToast,
   onNavigateToSection,
+  onDirtyChange,
+  onRequestConfirmDiscard,
 }: ContentStudioViewProps) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -126,6 +149,8 @@ export function ContentStudioView({
     additionalInstructions: '',
   });
   const [standaloneTitle, setStandaloneTitle] = useState('');
+  const [composerBaseline, setComposerBaseline] = useState<string | null>(null);
+  const [editorDirty, setEditorDirty] = useState(false);
 
   // In-flight & mutation states
   const [generating, setGenerating] = useState(false);
@@ -139,8 +164,28 @@ export function ContentStudioView({
   const [assetToDelete, setAssetToDelete] = useState<ContentAsset | null>(null);
   const [deleting, setDeleting] = useState(false);
 
+  const brandId = brand.id;
+
   const inFlightRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const brandRef = useRef(brand);
+  brandRef.current = brand;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const onClearHandoffRef = useRef(onClearHandoff);
+  onClearHandoffRef.current = onClearHandoff;
+  const onStudioChangedRef = useRef(onStudioChanged);
+  onStudioChangedRef.current = onStudioChanged;
+  const initialHandoffRef = useRef(initialHandoff);
+  initialHandoffRef.current = initialHandoff;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  const workspaceLoadSeqRef = useRef(0);
+  const loadedBrandIdRef = useRef<string | null>(null);
+  const openAssetSeqRef = useRef(0);
+  const processedHandoffRef = useRef<ContentStudioHandoffPayload | null>(null);
+  const processedHandoffKeyRef = useRef<string | null>(null);
 
   const approvedContext = useMemo(
     () => extractStudioApprovedContext(brand, strategyModules),
@@ -155,82 +200,222 @@ export function ContentStudioView({
   }, [calendarWithItems]);
 
   const loadWorkspaceData = useCallback(async () => {
+    workspaceLoadSeqRef.current += 1;
+    const requestSeq = workspaceLoadSeqRef.current;
+
     setLoading(true);
     setLoadError(null);
     try {
-      const [modulesRes, calendarsRes, assetsRes] = await Promise.all([
-        api.listStrategyModules(brand.id),
-        api.listContentCalendars(brand.id),
-        api.listContentAssets(brand.id),
-      ]);
+      const pendingHandoff = initialHandoffRef.current;
+      const hasValidPendingHandoff = Boolean(
+        pendingHandoff && validateContentStudioHandoffPayload(pendingHandoff, brandId).valid,
+      );
 
-      const brandModules = modulesRes.modules.filter((m) => m.brandId === brand.id);
-      const brandCalendars = calendarsRes.calendars.filter((c) => c.brandId === brand.id);
-      const brandAssets = assetsRes.assets.filter((a) => a.brandId === brand.id);
+      const result = await fetchStudioWorkspaceSnapshot({
+        brandId,
+        getBrandSnapshot: () => brandRef.current,
+        requestSeq,
+        isLatestSeq: (seq) => workspaceLoadSeqRef.current === seq,
+        fetcher: api,
+        hasValidPendingHandoff,
+      });
 
-      setStrategyModules(brandModules);
-      setAssets(brandAssets);
-
-      let loadedCal: ContentCalendarWithItems | null = null;
-      if (brandCalendars.length > 0) {
-        const { calendar } = await api.getContentCalendar(brand.id, brandCalendars[0].id);
-        loadedCal = calendar;
+      if (result.status === 'stale') {
+        return;
       }
-      setCalendarWithItems(loadedCal);
 
-      const ctx = extractStudioApprovedContext(brand, brandModules);
-
-      // Validate and apply incoming handoff payload from Content Calendar
-      if (initialHandoff) {
-        const check = validateContentStudioHandoffPayload(initialHandoff, brand.id);
-        if (check.valid && check.payload) {
-          setActiveHandoff(check.payload);
-          setOptions(buildDefaultGenerationOptions(ctx, check.payload));
-          setStandaloneTitle(check.payload.title);
-          setActiveAsset(null);
-          setShowComposer(true);
-          setActiveTab('studio');
-        } else {
-          onToast('error', check.error ?? 'Rejected invalid calendar handoff payload.');
-          onClearHandoff?.();
-        }
-      } else {
-        setOptions(buildDefaultGenerationOptions(ctx, null));
-        if (brandAssets.length > 0) {
-          const { asset } = await api.getContentAsset(brand.id, brandAssets[0].id);
-          setActiveAsset(asset);
-          setShowComposer(false);
-        } else {
-          setActiveAsset(null);
-          setShowComposer(true);
-        }
-      }
+      setStrategyModules(result.strategyModules);
+      setAssets(result.assets);
+      setCalendarWithItems(result.calendarWithItems);
+      setActiveAsset(result.activeAsset);
+      setShowComposer(result.showComposer);
+      setOptions(result.defaultOptions);
+      setStandaloneTitle('');
+      setComposerBaseline(
+        createBaselineSnapshot(
+          buildContentStudioComposerSnapshot({
+            activeHandoffCalendarItemId: null,
+            standaloneTitle: '',
+            options: result.defaultOptions,
+          }),
+        ),
+      );
+      loadedBrandIdRef.current = brandId;
     } catch (err) {
+      if (workspaceLoadSeqRef.current !== requestSeq) {
+        return;
+      }
       setLoadError(
         err instanceof Error ? err.message : 'Failed to load Content Studio workspace.',
       );
     } finally {
-      setLoading(false);
+      if (workspaceLoadSeqRef.current === requestSeq) {
+        setLoading(false);
+      }
     }
-  }, [brand, initialHandoff, onClearHandoff, onToast]);
+  }, [brandId]);
 
   useEffect(() => {
+    loadedBrandIdRef.current = null;
+    processedHandoffRef.current = null;
+    processedHandoffKeyRef.current = null;
     setActiveAsset(null);
     setAssets([]);
+    setStrategyModules([]);
+    setCalendarWithItems(null);
+    setActiveHandoff(null);
+    setStandaloneTitle('');
+    setComposerBaseline(null);
+    setEditorDirty(false);
+    onDirtyChangeRef.current?.(false);
     setGenerateError(null);
     setRefineError(null);
+    setLoading(true);
     void loadWorkspaceData();
     return () => {
+      workspaceLoadSeqRef.current += 1;
       abortControllerRef.current?.abort();
     };
-  }, [brand.id, loadWorkspaceData]);
+  }, [brandId, loadWorkspaceData]);
+
+  useEffect(() => {
+    if (initialHandoff == null) {
+      processedHandoffRef.current = null;
+      processedHandoffKeyRef.current = null;
+      return;
+    }
+
+    const { shouldProcess, handoffKey } = shouldProcessStudioHandoff({
+      loading,
+      loadedBrandId: loadedBrandIdRef.current,
+      brandId,
+      initialHandoff,
+      processedHandoffRefCurrent: processedHandoffRef.current,
+      processedHandoffKey: processedHandoffKeyRef.current,
+    });
+
+    if (!shouldProcess) {
+      return;
+    }
+
+    processedHandoffRef.current = initialHandoff;
+    processedHandoffKeyRef.current = handoffKey;
+
+    const check = validateContentStudioHandoffPayload(initialHandoff, brandId);
+    if (check.valid && check.payload) {
+      const ctx = extractStudioApprovedContext(brandRef.current, strategyModules);
+      const nextOptions = buildDefaultGenerationOptions(ctx, check.payload);
+      setActiveHandoff(check.payload);
+      setOptions(nextOptions);
+      setStandaloneTitle(check.payload.title);
+      setActiveAsset(null);
+      setEditorDirty(false);
+      setShowComposer(true);
+      setActiveTab('studio');
+      setComposerBaseline(
+        createBaselineSnapshot(
+          buildContentStudioComposerSnapshot({
+            activeHandoffCalendarItemId: check.payload.calendarItemId,
+            standaloneTitle: check.payload.title,
+            options: nextOptions,
+          }),
+        ),
+      );
+      onClearHandoffRef.current?.();
+    } else {
+      onToastRef.current('error', check.error ?? 'Rejected invalid calendar handoff payload.');
+      onClearHandoffRef.current?.();
+    }
+  }, [brandId, initialHandoff, loading, strategyModules]);
+
+  const composerDirty = useMemo(() => {
+    if (!showComposer || activeTab !== 'studio' || composerBaseline === null) {
+      return false;
+    }
+    return isSnapshotDirty(
+      buildContentStudioComposerSnapshot({
+        activeHandoffCalendarItemId: activeHandoff?.calendarItemId ?? null,
+        standaloneTitle,
+        options,
+      }),
+      composerBaseline,
+    );
+  }, [showComposer, activeTab, composerBaseline, activeHandoff?.calendarItemId, standaloneTitle, options]);
+
+  const effectiveEditorDirty =
+    !showComposer && activeTab === 'studio' && Boolean(activeAsset) && editorDirty;
+
+  const studioDirty = composerDirty || effectiveEditorDirty;
+
+  useEffect(() => {
+    onDirtyChange?.(studioDirty);
+  }, [studioDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
+
+  const clearLocalDirtyState = useCallback(() => {
+    setEditorDirty(false);
+    setComposerBaseline(null);
+    onDirtyChange?.(false);
+  }, [onDirtyChange]);
+
+  const guardStudioTransition = useCallback(
+    (
+      proceed: () => void,
+      customOptions?: {
+        title?: string;
+        description?: string;
+        confirmLabel?: string;
+      },
+    ) => {
+      if (!studioDirty || !onRequestConfirmDiscard) {
+        proceed();
+        return;
+      }
+      onRequestConfirmDiscard(
+        () => {
+          clearLocalDirtyState();
+          proceed();
+        },
+        {
+          title: customOptions?.title ?? 'Discard unsaved changes?',
+          description:
+            customOptions?.description ??
+            'You have unsaved edits in Content Studio. Leaving now will discard your changes.',
+          confirmLabel: customOptions?.confirmLabel ?? 'Discard Changes',
+        },
+      );
+    },
+    [studioDirty, onRequestConfirmDiscard, clearLocalDirtyState],
+  );
+
+  const resetComposerClean = useCallback(() => {
+    const freshOptions = buildDefaultGenerationOptions(approvedContext, null);
+    setActiveHandoff(null);
+    setStandaloneTitle('');
+    setOptions(freshOptions);
+    setGenerateError(null);
+    setComposerBaseline(
+      createBaselineSnapshot(
+        buildContentStudioComposerSnapshot({
+          activeHandoffCalendarItemId: null,
+          standaloneTitle: '',
+          options: freshOptions,
+        }),
+      ),
+    );
+  }, [approvedContext]);
 
   const handleSelectCalendarItem = (itemId: string) => {
     if (!itemId) {
       setActiveHandoff(null);
       setOptions(buildDefaultGenerationOptions(approvedContext, null));
       setStandaloneTitle('');
-      onClearHandoff?.();
+      onClearHandoffRef.current?.();
       return;
     }
     if (!calendarWithItems) return;
@@ -244,37 +429,83 @@ export function ContentStudioView({
     setStandaloneTitle(handoff.title);
   };
 
+  const handleMissingAsset = (missingAssetId: string, toastMessage: string) => {
+    const reconciled = reconcileStateAfterAssetMissingOrDeleted({
+      assets,
+      activeAssetId: activeAsset?.id ?? null,
+      missingAssetId,
+    });
+    setAssets(reconciled.assets);
+    if (reconciled.shouldClearActiveAsset) {
+      setActiveAsset(null);
+      if (reconciled.shouldShowComposer !== null) {
+        setShowComposer(reconciled.shouldShowComposer);
+      }
+    }
+    onToastRef.current('error', toastMessage);
+  };
+
   const handleOpenAsset = async (assetId: string) => {
+    openAssetSeqRef.current += 1;
+    const reqSeq = openAssetSeqRef.current;
+    const requestBrandId = brandId;
     setLoadingAsset(true);
     setRefineError(null);
     try {
-      const { asset } = await api.getContentAsset(brand.id, assetId);
+      const { asset } = await api.getContentAsset(requestBrandId, assetId);
+      if (openAssetSeqRef.current !== reqSeq || brandRef.current.id !== requestBrandId) return;
+      if (!asset || asset.brandId !== requestBrandId) {
+        handleMissingAsset(
+          assetId,
+          'Selected content asset is no longer available and was removed.',
+        );
+        return;
+      }
+      setEditorDirty(false);
       setActiveAsset(asset);
       setShowComposer(false);
       setActiveTab('studio');
     } catch (err) {
-      onToast(
-        'error',
-        err instanceof Error ? err.message : 'Failed to open content asset.',
-      );
+      if (openAssetSeqRef.current !== reqSeq || brandRef.current.id !== requestBrandId) return;
+      if (isAssetNotFoundError(err)) {
+        handleMissingAsset(
+          assetId,
+          'Selected content asset could not be found and was removed from your list.',
+        );
+      } else {
+        onToastRef.current(
+          'error',
+          err instanceof Error ? err.message : 'Failed to open content asset.',
+        );
+      }
     } finally {
-      setLoadingAsset(false);
+      if (openAssetSeqRef.current === reqSeq && brandRef.current.id === requestBrandId) {
+        setLoadingAsset(false);
+      }
     }
   };
 
-  const handleStartNewDraft = () => {
+  const runStartNewDraft = useCallback(() => {
+    setEditorDirty(false);
     setActiveAsset(null);
-    setActiveHandoff(null);
-    setStandaloneTitle('');
-    setOptions(buildDefaultGenerationOptions(approvedContext, null));
-    setGenerateError(null);
+    resetComposerClean();
     setShowComposer(true);
     setActiveTab('studio');
-    onClearHandoff?.();
+    onClearHandoffRef.current?.();
+  }, [resetComposerClean]);
+
+  const handleStartNewDraft = () => {
+    guardStudioTransition(runStartNewDraft, {
+      title: 'Discard edits and start a new asset?',
+      description:
+        'You have unsaved edits in Content Studio. Starting a new asset will discard your unsaved changes.',
+      confirmLabel: 'Discard & Start New',
+    });
   };
 
   const handleGenerateWithAi = async () => {
     if (inFlightRef.current) return;
+    const requestBrandId = brand.id;
     inFlightRef.current = true;
     setGenerating(true);
     setGenerateError(null);
@@ -285,12 +516,14 @@ export function ContentStudioView({
     try {
       const variables = buildStudioGenerateVariables(options, activeHandoff);
       const result = await executeBrandPrompt({
-        brandId: brand.id,
+        brandId: requestBrandId,
         promptId: 'content_studio_generate_asset',
         variables,
         includeApprovedModules: true,
         signal: controller.signal,
       });
+
+      if (brandRef.current.id !== requestBrandId) return;
 
       if (result.status !== 'success') {
         const msg =
@@ -304,7 +537,7 @@ export function ContentStudioView({
       const normalized = applyStudioGenerateOutput(result.output, options, activeHandoff);
       const createdTitle = standaloneTitle.trim() || normalized.title;
 
-      const { asset } = await api.createContentAsset(brand.id, {
+      const { asset } = await api.createContentAsset(requestBrandId, {
         calendarId: activeHandoff?.calendarId ?? null,
         calendarItemId: activeHandoff?.calendarItemId ?? null,
         title: createdTitle,
@@ -333,24 +566,32 @@ export function ContentStudioView({
         generatedAt: result.metadata.generatedAt,
       });
 
-      setAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)]);
+      if (brandRef.current.id !== requestBrandId) return;
+
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      setEditorDirty(false);
       setActiveAsset(asset);
+      resetComposerClean();
       setShowComposer(false);
-      onClearHandoff?.();
-      await onStudioChanged();
-      onToast('success', 'Generated draft saved to Content Studio (awaiting your review).');
+      onClearHandoffRef.current?.();
+      await onStudioChangedRef.current();
+      onToastRef.current('success', 'Generated draft saved to Content Studio (awaiting your review).');
     } catch (err) {
+      if (brandRef.current.id !== requestBrandId) return;
       const classified = classifyStudioAiError(err);
       setGenerateError(classified.message);
     } finally {
       inFlightRef.current = false;
       abortControllerRef.current = null;
-      setGenerating(false);
+      if (brandRef.current.id === requestBrandId) {
+        setGenerating(false);
+      }
     }
   };
 
   const handleCreateManualBlankDraft = async () => {
     if (saving || generating) return;
+    const requestBrandId = brand.id;
     setSaving(true);
     setGenerateError(null);
     try {
@@ -381,7 +622,7 @@ export function ContentStudioView({
         initialBody.articleSections = [{ heading: 'Key Insight', body: '' }];
       }
 
-      const { asset } = await api.createContentAsset(brand.id, {
+      const { asset } = await api.createContentAsset(requestBrandId, {
         calendarId: activeHandoff?.calendarId ?? null,
         calendarItemId: activeHandoff?.calendarItemId ?? null,
         title: fallbackTitle,
@@ -404,16 +645,23 @@ export function ContentStudioView({
         actionType: 'manual_create',
       });
 
-      setAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)]);
+      if (brandRef.current.id !== requestBrandId) return;
+
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      setEditorDirty(false);
       setActiveAsset(asset);
+      resetComposerClean();
       setShowComposer(false);
-      onClearHandoff?.();
-      await onStudioChanged();
-      onToast('success', 'Blank draft created and opened in editor.');
+      onClearHandoffRef.current?.();
+      await onStudioChangedRef.current();
+      onToastRef.current('success', 'Blank draft created and opened in editor.');
     } catch (err) {
+      if (brandRef.current.id !== requestBrandId) return;
       setGenerateError(err instanceof Error ? err.message : 'Failed to create draft.');
     } finally {
-      setSaving(false);
+      if (brandRef.current.id === requestBrandId) {
+        setSaving(false);
+      }
     }
   };
 
@@ -421,48 +669,76 @@ export function ContentStudioView({
     nextTitle: string,
     nextBody: ContentAssetBody,
     saveOptions?: { createVersion?: boolean; changeSummary?: string },
-  ) => {
-    if (!activeAsset || saving) return;
+  ): Promise<boolean> => {
+    if (!activeAsset || saving) return false;
+    const requestBrandId = brandId;
+    const targetAssetId = activeAsset.id;
     setSaving(true);
     try {
-      const { asset } = await api.updateContentAsset(brand.id, activeAsset.id, {
+      const { asset } = await api.updateContentAsset(requestBrandId, targetAssetId, {
         title: nextTitle,
         body: nextBody,
         createVersion: saveOptions?.createVersion,
         changeSummary: saveOptions?.changeSummary,
         actionType: saveOptions?.createVersion ? 'manual_snapshot' : 'manual_edit',
       });
+      if (brandRef.current.id !== requestBrandId) return false;
       setActiveAsset(asset);
-      setAssets((prev) => prev.map((a) => (a.id === asset.id ? asset : a)));
-      await onStudioChanged();
-      onToast(
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      await onStudioChangedRef.current();
+      onToastRef.current(
         'success',
         saveOptions?.createVersion
           ? `Saved Version ${asset.currentVersionNumber}.`
           : 'Draft changes saved.',
       );
+      return true;
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to save draft.');
+      if (brandRef.current.id !== requestBrandId) return false;
+      if (isAssetNotFoundError(err)) {
+        handleMissingAsset(
+          targetAssetId,
+          'This content asset no longer exists and has been cleared.',
+        );
+      } else {
+        onToastRef.current('error', err instanceof Error ? err.message : 'Failed to save draft.');
+      }
+      return false;
     } finally {
-      setSaving(false);
+      if (brandRef.current.id === requestBrandId) {
+        setSaving(false);
+      }
     }
   };
 
   const handleChangeStatus = async (nextStatus: ContentAssetStatus) => {
     if (!activeAsset || saving) return;
+    const requestBrandId = brandId;
+    const targetAssetId = activeAsset.id;
     setSaving(true);
     try {
-      const { asset } = await api.updateContentAsset(brand.id, activeAsset.id, {
+      const { asset } = await api.updateContentAsset(requestBrandId, targetAssetId, {
         workflowStatus: nextStatus,
       });
+      if (brandRef.current.id !== requestBrandId) return;
       setActiveAsset(asset);
-      setAssets((prev) => prev.map((a) => (a.id === asset.id ? asset : a)));
-      await onStudioChanged();
-      onToast('success', `Asset status updated to ${nextStatus.replace(/_/g, ' ')}.`);
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      await onStudioChangedRef.current();
+      onToastRef.current('success', `Asset status updated to ${nextStatus.replace(/_/g, ' ')}.`);
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to update status.');
+      if (brandRef.current.id !== requestBrandId) return;
+      if (isAssetNotFoundError(err)) {
+        handleMissingAsset(
+          targetAssetId,
+          'This content asset no longer exists and has been cleared.',
+        );
+      } else {
+        onToastRef.current('error', err instanceof Error ? err.message : 'Failed to update status.');
+      }
     } finally {
-      setSaving(false);
+      if (brandRef.current.id === requestBrandId) {
+        setSaving(false);
+      }
     }
   };
 
@@ -475,8 +751,10 @@ export function ContentStudioView({
       instructions?: string;
       selectedSectionText?: string;
     },
-  ) => {
-    if (!activeAsset || inFlightRef.current) return;
+  ): Promise<boolean> => {
+    if (!activeAsset || inFlightRef.current) return false;
+    const requestBrandId = brand.id;
+    const targetAsset = activeAsset;
     inFlightRef.current = true;
     setRefining(true);
     setActiveRefineAction(action);
@@ -488,7 +766,7 @@ export function ContentStudioView({
     try {
       const variables = buildStudioRefineVariables(
         {
-          ...activeAsset,
+          ...targetAsset,
           title: draftSnapshot.title,
           body: draftSnapshot.body,
         },
@@ -497,12 +775,14 @@ export function ContentStudioView({
       );
 
       const result = await executeBrandPrompt({
-        brandId: brand.id,
+        brandId: requestBrandId,
         promptId: 'content_studio_refine_asset',
         variables,
         includeApprovedModules: true,
         signal: controller.signal,
       });
+
+      if (brandRef.current.id !== requestBrandId) return false;
 
       if (result.status !== 'success') {
         const msg =
@@ -510,7 +790,7 @@ export function ContentStudioView({
             ? result.message
             : result.error || 'AI refinement failed structured output validation.';
         setRefineError(msg);
-        return;
+        return false;
       }
 
       const refined = applyStudioRefineOutput(
@@ -520,7 +800,7 @@ export function ContentStudioView({
         action,
       );
 
-      const { asset } = await api.createContentAssetVersion(brand.id, activeAsset.id, {
+      const { asset } = await api.createContentAssetVersion(requestBrandId, targetAsset.id, {
         title: refined.title,
         body: refined.body,
         changeSummary: refined.changeSummary,
@@ -532,103 +812,184 @@ export function ContentStudioView({
         generatedAt: result.metadata.generatedAt,
       });
 
+      if (brandRef.current.id !== requestBrandId) return false;
+
       setActiveAsset(asset);
-      setAssets((prev) => prev.map((a) => (a.id === asset.id ? asset : a)));
-      await onStudioChanged();
-      onToast('success', `${refined.changeSummary} (saved as Version ${asset.currentVersionNumber}).`);
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      await onStudioChangedRef.current();
+      onToastRef.current(
+        'success',
+        `${refined.changeSummary} (saved as Version ${asset.currentVersionNumber}).`,
+      );
+      return true;
     } catch (err) {
-      const classified = classifyStudioAiError(err);
-      setRefineError(classified.message);
+      if (brandRef.current.id !== requestBrandId) return false;
+      if (isAssetNotFoundError(err)) {
+        handleMissingAsset(
+          targetAsset.id,
+          'This content asset no longer exists and has been cleared.',
+        );
+      } else {
+        const classified = classifyStudioAiError(err);
+        setRefineError(classified.message);
+      }
+      return false;
     } finally {
       inFlightRef.current = false;
       abortControllerRef.current = null;
-      setRefining(false);
-      setActiveRefineAction(null);
+      if (brandRef.current.id === requestBrandId) {
+        setRefining(false);
+        setActiveRefineAction(null);
+      }
     }
   };
 
   const handleRestoreVersion = async (version: ContentAssetVersion) => {
     if (!activeAsset || saving) return;
+    const requestBrandId = brandId;
+    const targetAssetId = activeAsset.id;
     setSaving(true);
     try {
-      const { asset } = await api.createContentAssetVersion(brand.id, activeAsset.id, {
+      const { asset } = await api.createContentAssetVersion(requestBrandId, targetAssetId, {
         title: version.title,
         body: version.body,
         changeSummary: `Restored content from Version ${version.versionNumber}`,
         actionType: 'restore_version',
         source: version.source,
       });
+      if (brandRef.current.id !== requestBrandId) return;
       setActiveAsset(asset);
-      setAssets((prev) => prev.map((a) => (a.id === asset.id ? asset : a)));
-      await onStudioChanged();
-      onToast('success', `Restored v${version.versionNumber} as new Version ${asset.currentVersionNumber}.`);
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
+      await onStudioChangedRef.current();
+      onToastRef.current(
+        'success',
+        `Restored v${version.versionNumber} as new Version ${asset.currentVersionNumber}.`,
+      );
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to restore version.');
+      if (brandRef.current.id !== requestBrandId) return;
+      if (isAssetNotFoundError(err)) {
+        handleMissingAsset(
+          targetAssetId,
+          'This content asset no longer exists and has been cleared.',
+        );
+      } else {
+        onToastRef.current(
+          'error',
+          err instanceof Error ? err.message : 'Failed to restore version.',
+        );
+      }
     } finally {
-      setSaving(false);
+      if (brandRef.current.id === requestBrandId) {
+        setSaving(false);
+      }
     }
   };
 
   const handleDuplicateAsset = async (asset: ContentAsset) => {
+    const requestBrandId = brandId;
     setBusyAssetId(asset.id);
     try {
       const dupInput = buildDuplicateAssetInput(asset);
-      const { asset: created } = await api.createContentAsset(brand.id, dupInput);
-      setAssets((prev) => [created, ...prev]);
+      const { asset: created } = await api.createContentAsset(requestBrandId, dupInput);
+      if (brandRef.current.id !== requestBrandId) return;
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, created));
+      setEditorDirty(false);
       setActiveAsset(created);
       setShowComposer(false);
       setActiveTab('studio');
-      await onStudioChanged();
-      onToast('success', `Duplicated "${asset.title}" as a new draft.`);
+      await onStudioChangedRef.current();
+      onToastRef.current('success', `Duplicated "${asset.title}" as a new draft.`);
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to duplicate asset.');
+      if (brandRef.current.id !== requestBrandId) return;
+      onToastRef.current(
+        'error',
+        err instanceof Error ? err.message : 'Failed to duplicate asset.',
+      );
     } finally {
-      setBusyAssetId(null);
+      if (brandRef.current.id === requestBrandId) {
+        setBusyAssetId(null);
+      }
     }
   };
 
   const handleToggleArchive = async (asset: ContentAsset) => {
+    const requestBrandId = brandId;
     setBusyAssetId(asset.id);
     try {
       const nextStatus: ContentAssetStatus =
         asset.workflowStatus === 'archived' ? 'draft' : 'archived';
-      const { asset: updated } = await api.updateContentAsset(brand.id, asset.id, {
+      const { asset: updated } = await api.updateContentAsset(requestBrandId, asset.id, {
         workflowStatus: nextStatus,
       });
-      setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      if (brandRef.current.id !== requestBrandId) return;
+      setAssets((prev) => reconcileAssetsAfterUpsert(prev, updated));
       if (activeAsset?.id === updated.id) {
         setActiveAsset(updated);
       }
-      await onStudioChanged();
-      onToast(
+      await onStudioChangedRef.current();
+      onToastRef.current(
         'success',
         nextStatus === 'archived' ? 'Asset archived.' : 'Asset restored to Draft.',
       );
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to update archive state.');
+      if (brandRef.current.id !== requestBrandId) return;
+      if (isAssetNotFoundError(err)) {
+        handleMissingAsset(
+          asset.id,
+          'This content asset no longer exists and was removed from your list.',
+        );
+      } else {
+        onToastRef.current(
+          'error',
+          err instanceof Error ? err.message : 'Failed to update archive state.',
+        );
+      }
     } finally {
-      setBusyAssetId(null);
+      if (brandRef.current.id === requestBrandId) {
+        setBusyAssetId(null);
+      }
     }
   };
 
   const handleConfirmDelete = async () => {
     if (!assetToDelete) return;
+    const requestBrandId = brandId;
+    const targetDeleteId = assetToDelete.id;
     setDeleting(true);
     try {
-      await api.deleteContentAsset(brand.id, assetToDelete.id);
-      const remaining = assets.filter((a) => a.id !== assetToDelete.id);
-      setAssets(remaining);
-      if (activeAsset?.id === assetToDelete.id) {
+      await api.deleteContentAsset(requestBrandId, targetDeleteId);
+      if (brandRef.current.id !== requestBrandId) return;
+      const reconciled = reconcileStateAfterAssetMissingOrDeleted({
+        assets,
+        activeAssetId: activeAsset?.id ?? null,
+        missingAssetId: targetDeleteId,
+      });
+      setAssets(reconciled.assets);
+      if (reconciled.shouldClearActiveAsset) {
+        setEditorDirty(false);
         setActiveAsset(null);
-        setShowComposer(true);
+        if (reconciled.shouldShowComposer !== null) {
+          setShowComposer(reconciled.shouldShowComposer);
+        }
       }
       setAssetToDelete(null);
-      await onStudioChanged();
-      onToast('success', 'Content asset deleted.');
+      await onStudioChangedRef.current();
+      onToastRef.current('success', 'Content asset deleted.');
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Failed to delete asset.');
+      if (brandRef.current.id !== requestBrandId) return;
+      if (isAssetNotFoundError(err)) {
+        setAssetToDelete(null);
+        handleMissingAsset(
+          targetDeleteId,
+          'Content asset was already removed and cleared from the workspace.',
+        );
+      } else {
+        onToastRef.current('error', err instanceof Error ? err.message : 'Failed to delete asset.');
+      }
     } finally {
-      setDeleting(false);
+      if (brandRef.current.id === requestBrandId) {
+        setDeleting(false);
+      }
     }
   };
 
@@ -682,7 +1043,10 @@ export function ContentStudioView({
           <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
             <button
               type="button"
-              onClick={() => setActiveTab('studio')}
+              onClick={() => {
+                if (activeTab === 'studio') return;
+                setActiveTab('studio');
+              }}
               className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'studio'
                   ? 'bg-white text-slate-900 shadow-sm'
@@ -694,7 +1058,15 @@ export function ContentStudioView({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('library')}
+              onClick={() => {
+                if (activeTab === 'library') return;
+                guardStudioTransition(() => setActiveTab('library'), {
+                  title: 'Discard unsaved edits and open Library?',
+                  description:
+                    'You have unsaved edits in Content Studio. Switching to the Asset Library will discard your unsaved changes.',
+                  confirmLabel: 'Discard & Open Library',
+                });
+              }}
               className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'library'
                   ? 'bg-white text-slate-900 shadow-sm'
@@ -774,7 +1146,11 @@ export function ContentStudioView({
           assets={assets}
           activeAssetId={activeAsset?.id ?? null}
           busyAssetId={busyAssetId}
-          onOpenAsset={(id) => void handleOpenAsset(id)}
+          onOpenAsset={(id) =>
+            guardStudioTransition(() => {
+              void handleOpenAsset(id);
+            })
+          }
           onDuplicateAsset={handleDuplicateAsset}
           onToggleArchive={handleToggleArchive}
           onRequestDeleteAsset={setAssetToDelete}
@@ -785,10 +1161,10 @@ export function ContentStudioView({
           {/* Quick Asset Switcher when editing existing assets */}
           {assets.length > 0 && !showComposer && (
             <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex w-full min-w-0 flex-1 items-center gap-3">
                 <label
                   htmlFor="studio-active-asset-select"
-                  className="text-xs font-medium text-slate-500 whitespace-nowrap"
+                  className="shrink-0 text-xs font-medium text-slate-500 whitespace-nowrap"
                 >
                   Active asset
                 </label>
@@ -796,9 +1172,21 @@ export function ContentStudioView({
                   id="studio-active-asset-select"
                   value={activeAsset?.id ?? ''}
                   onChange={(e) => {
-                    if (e.target.value) void handleOpenAsset(e.target.value);
+                    const nextId = e.target.value;
+                    if (!nextId || nextId === activeAsset?.id) return;
+                    guardStudioTransition(
+                      () => {
+                        void handleOpenAsset(nextId);
+                      },
+                      {
+                        title: 'Discard unsaved edits and switch asset?',
+                        description:
+                          'You have unsaved edits on the current asset. Switching to another asset will discard your unsaved changes.',
+                        confirmLabel: 'Discard & Switch Asset',
+                      },
+                    );
                   }}
-                  className="min-h-[38px] max-w-full sm:max-w-md rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-blue-600 focus:outline-none truncate"
+                  className="min-h-[38px] w-full min-w-0 flex-1 max-w-full sm:w-auto sm:flex-initial sm:max-w-md rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-800 focus:border-blue-600 focus:outline-none truncate"
                 >
                   {assets.map((a) => (
                     <option key={a.id} value={a.id}>
@@ -809,7 +1197,20 @@ export function ContentStudioView({
               </div>
               <button
                 type="button"
-                onClick={() => setShowComposer(true)}
+                onClick={() =>
+                  guardStudioTransition(
+                    () => {
+                      resetComposerClean();
+                      setShowComposer(true);
+                    },
+                    {
+                      title: 'Discard unsaved edits and generate another asset?',
+                      description:
+                        'You have unsaved edits on the current asset. Opening the generator will discard your unsaved changes.',
+                      confirmLabel: 'Discard & Continue',
+                    },
+                  )
+                }
                 className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0"
               >
                 <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -833,7 +1234,20 @@ export function ContentStudioView({
                 {activeAsset && (
                   <button
                     type="button"
-                    onClick={() => setShowComposer(false)}
+                    onClick={() =>
+                      guardStudioTransition(
+                        () => {
+                          resetComposerClean();
+                          setShowComposer(false);
+                        },
+                        {
+                          title: 'Discard new asset setup and return to editor?',
+                          description:
+                            'You have unsaved changes in the Create Content Asset form. Returning to the active editor will discard them.',
+                          confirmLabel: 'Discard & Return',
+                        },
+                      )
+                    }
                     className="text-xs font-medium text-slate-600 hover:text-slate-900 self-start sm:self-auto"
                   >
                     Return to Active Editor
@@ -1086,18 +1500,21 @@ export function ContentStudioView({
                   >
                     Additional Creative Instructions (optional)
                   </label>
-                  <input
+                  <VoiceTextarea
                     id="studio-opt-instructions"
-                    type="text"
+                    rows={2}
                     value={options.additionalInstructions}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setOptions((prev) => ({
                         ...prev,
-                        additionalInstructions: e.target.value,
+                        additionalInstructions: next,
                       }))
                     }
+                    voiceLabel="Additional Creative Instructions"
+                    voiceModule="Content Studio"
+                    voiceBrandId={brand.id}
                     placeholder="Specific angle, product detail to highlight, or formatting constraint..."
-                    className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800 focus:border-blue-600 focus:outline-none"
                   />
                 </div>
               </div>
@@ -1173,6 +1590,8 @@ export function ContentStudioView({
               onDuplicate={() => handleDuplicateAsset(activeAsset)}
               onOpenCalendar={() => onNavigateToSection('content-calendar')}
               onCopySuccess={(msg) => onToast('success', msg)}
+              onDirtyChange={setEditorDirty}
+              onRequestConfirmDiscard={onRequestConfirmDiscard}
             />
           ) : null}
         </div>

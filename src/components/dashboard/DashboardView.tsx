@@ -58,7 +58,7 @@ export function DashboardView({
       value: metrics.strategiesCreated,
       helper:
         metrics.strategiesCreated === 0
-          ? 'Strategy modules available in Phase 2'
+          ? 'Complete strategy modules in any brand workspace'
           : 'Brands with completed strategy modules',
       icon: Layers,
     },
@@ -67,7 +67,7 @@ export function DashboardView({
       value: metrics.contentPiecesGenerated,
       helper:
         metrics.contentPiecesGenerated === 0
-          ? 'Content Studio generation starts in Phase 2'
+          ? 'Draft and approve assets in Content Studio'
           : 'Drafted & published assets',
       icon: FileText,
     },
@@ -97,7 +97,7 @@ export function DashboardView({
     },
     {
       label: 'Open Content Studio',
-      description: 'Preview upcoming content tools',
+      description: 'Generate, refine, and approve content assets',
       icon: PenTool,
       route: { view: 'content-studio' } as AppRoute,
     },

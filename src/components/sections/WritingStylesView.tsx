@@ -21,12 +21,13 @@ export function WritingStylesView({ onNavigate }: WritingStylesViewProps) {
       <UpcomingModuleState
         icon={Feather}
         title="Writing Style Library"
-        phaseLabel="Phase 1 Foundation — Style profiles unlock in Phase 2"
-        description="Writing Styles ensure every piece of content generated for a brand follows clear rules for cadence, vocabulary, reading level, and structural formatting."
+        phaseLabel="Standalone Library — Not Yet Enabled"
+        scopeHeading="Where voice & tone rules live today"
+        description="A standalone cross-brand preset library is not enabled in this workspace. Brand-specific tone of voice, editorial guidelines, and content formatting rules are configured inside each brand's Content Strategy and applied in Content Studio."
         plannedCapabilities={[
-          'Create reusable voice presets (e.g., Executive Briefing, Technical Deep-Dive, Conversational)',
-          'Assign default writing styles per brand or content channel',
-          'Specify banned phrases, formatting guidelines, and CTA conventions',
+          'Brand tone of voice, attributes, and editorial guardrails are managed per brand in Content Strategy',
+          'Draft generation and refinement in Content Studio accept per-asset tone and format preferences',
+          'Cross-brand reusable style presets are not currently stored in this library view',
         ]}
         primaryActionLabel="Back to Dashboard"
         onPrimaryAction={() => onNavigate({ view: 'dashboard' })}

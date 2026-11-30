@@ -875,12 +875,19 @@ export function applyCalendarBatchOutput(params: {
 export function validateCalendarItemInput(
   input: Partial<CreateContentCalendarItemInput>,
   allowedPlatforms?: readonly string[],
+  calendarStartDate?: string,
+  calendarEndDate?: string,
 ): string | null {
   if (!cleanString(input.title) || cleanString(input.title).length < 3) {
     return 'Content title must be at least 3 characters.';
   }
   if (!input.scheduledDate || !isValidIsoDate(input.scheduledDate)) {
     return 'Scheduled date must be a valid YYYY-MM-DD date.';
+  }
+  if (calendarStartDate && calendarEndDate) {
+    if (input.scheduledDate < calendarStartDate || input.scheduledDate > calendarEndDate) {
+      return `Scheduled date must fall within the active calendar window (${calendarStartDate} to ${calendarEndDate}, inclusive).`;
+    }
   }
   const platform = cleanString(input.platform);
   if (!platform) {

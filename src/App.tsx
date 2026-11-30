@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './services/api';
 import type {
   ActivityEvent,
@@ -9,6 +9,16 @@ import type {
   WorkspaceSection,
 } from './types/brand';
 import { parseRoute, routeToPath, type AppRoute } from './utils/router';
+import {
+  HISTORY_INDEX_STATE_KEY,
+  advanceHistoryTrackerOnPush,
+  createInitialHistoryTracker,
+  readHistoryIndex,
+  resolvePopStateDiscard,
+  resolvePopStateStay,
+  resolvePopStateTransition,
+  type HistoryTrackerState,
+} from './utils/unsavedChanges';
 import { AppShell } from './components/layout/AppShell';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { MyBrandsView } from './components/brands/MyBrandsView';
@@ -18,11 +28,11 @@ import { ContentStudioGlobalView } from './components/sections/ContentStudioGlob
 import { WritingStylesView } from './components/sections/WritingStylesView';
 import { PromptLibraryView } from './components/sections/PromptLibraryView';
 import { SettingsView } from './components/sections/SettingsView';
-import { Phase2AVerifyView } from './components/sections/Phase2AVerifyView';
 import { ConfirmDialog } from './components/common/ConfirmDialog';
 import { ToastBanner, type ToastMessage } from './components/common/ToastBanner';
 import { useAuth } from './auth/AuthProvider';
 import { LoginView } from './components/auth/LoginView';
+import { VoiceRecordingProvider } from './components/voice';
 
 const INITIAL_PROFILE: UserProfile = {
   id: 'user-default',
@@ -69,8 +79,79 @@ export function App() {
   const [brandToDelete, setBrandToDelete] = useState<Brand | null>(null);
   const [deleting, setDeleting] = useState<boolean>(false);
 
-  const [formDirty, setFormDirty] = useState<boolean>(false);
-  const [pendingRoute, setPendingRoute] = useState<AppRoute | null>(null);
+  const dirtySourcesRef = useRef<Map<string, boolean>>(new Map());
+  const [isAnyDirty, setIsAnyDirty] = useState<boolean>(false);
+
+  interface PendingDiscardConfirmation {
+    title: string;
+    description: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    onConfirm: () => void;
+    onCancel?: () => void;
+  }
+
+  const [pendingConfirmation, setPendingConfirmation] =
+    useState<PendingDiscardConfirmation | null>(null);
+  const pendingConfirmationRef = useRef<PendingDiscardConfirmation | null>(null);
+
+  const routeRef = useRef<AppRoute>(route);
+  routeRef.current = route;
+
+  const historyTrackerRef = useRef<HistoryTrackerState>(
+    createInitialHistoryTracker(readHistoryIndex(window.history.state) ?? 0),
+  );
+  const pendingPopProceedRef = useRef<(() => void) | null>(null);
+
+  const setDirtySource = useCallback((sourceKey: string, dirty: boolean) => {
+    const map = dirtySourcesRef.current;
+    const prev = map.get(sourceKey) === true;
+    if (prev === dirty) return;
+    if (dirty) {
+      map.set(sourceKey, true);
+    } else {
+      map.delete(sourceKey);
+    }
+    setIsAnyDirty(map.size > 0);
+  }, []);
+
+  const clearAllDirtySourcesSync = useCallback(() => {
+    dirtySourcesRef.current.clear();
+    setIsAnyDirty(false);
+  }, []);
+
+  const requestConfirmDiscard = useCallback(
+    (
+      onDiscard: () => void,
+      options?: {
+        title?: string;
+        description?: string;
+        confirmLabel?: string;
+        cancelLabel?: string;
+      },
+    ) => {
+      if (pendingConfirmationRef.current) return;
+      const confirmation: PendingDiscardConfirmation = {
+        title: options?.title ?? 'Discard unsaved changes?',
+        description:
+          options?.description ??
+          'You have unsaved changes. Continuing will discard your unsaved edits.',
+        confirmLabel: options?.confirmLabel ?? 'Discard Changes',
+        cancelLabel: options?.cancelLabel ?? 'Continue Editing',
+        onConfirm: onDiscard,
+      };
+      pendingConfirmationRef.current = confirmation;
+      setPendingConfirmation(confirmation);
+    },
+    [],
+  );
+
+  const handleBrandFormDirtyChange = useCallback(
+    (dirty: boolean) => {
+      setDirtySource('brand-form', dirty);
+    },
+    [setDirtySource],
+  );
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
     setToast({
@@ -103,45 +184,129 @@ export function App() {
   }, [auth.loading, auth.session, refreshOverview]);
 
   useEffect(() => {
-    const handlePopState = () => {
-      setFormDirty(false);
-      setFormError(null);
-      setRoute(parseRoute(window.location.pathname));
+    if (readHistoryIndex(window.history.state) === null) {
+      const existingState =
+        window.history.state && typeof window.history.state === 'object'
+          ? (window.history.state as Record<string, unknown>)
+          : {};
+      window.history.replaceState(
+        { ...existingState, [HISTORY_INDEX_STATE_KEY]: historyTrackerRef.current.currentIndex },
+        '',
+        window.location.pathname + window.location.search,
+      );
+    }
+
+    const handlePopState = (event: PopStateEvent) => {
+      const resolution = resolvePopStateTransition({
+        tracker: historyTrackerRef.current,
+        targetIndexFromState: readHistoryIndex(event.state),
+        isDirty: dirtySourcesRef.current.size > 0,
+        currentPathname: window.location.pathname,
+      });
+      historyTrackerRef.current = resolution.nextTracker;
+
+      if (resolution.kind === 'ignore') {
+        const queuedProceed = pendingPopProceedRef.current;
+        if (queuedProceed && historyTrackerRef.current.suppressCount === 0) {
+          pendingPopProceedRef.current = null;
+          queuedProceed();
+        }
+        return;
+      }
+
+      if (resolution.kind === 'revert_duplicate') {
+        window.history.go(resolution.restoreDelta);
+        return;
+      }
+
+      if (resolution.kind === 'commit') {
+        clearAllDirtySourcesSync();
+        setFormError(null);
+        setRoute(parseRoute(resolution.nextPath));
+        return;
+      }
+
+      window.history.go(resolution.restoreDelta);
+      const confirmation: PendingDiscardConfirmation = {
+        title: 'Discard unsaved changes?',
+        description:
+          'You have unsaved changes in this workspace. Navigating away will discard your edits.',
+        confirmLabel: 'Discard Changes',
+        cancelLabel: 'Continue Editing',
+        onConfirm: () => {
+          historyTrackerRef.current = resolvePopStateDiscard(historyTrackerRef.current);
+          clearAllDirtySourcesSync();
+          setFormError(null);
+          const proceed = () => {
+            window.history.go(resolution.proceedDelta);
+          };
+          if (historyTrackerRef.current.suppressCount > 0) {
+            pendingPopProceedRef.current = proceed;
+          } else {
+            proceed();
+          }
+        },
+        onCancel: () => {
+          pendingPopProceedRef.current = null;
+          historyTrackerRef.current = resolvePopStateStay(historyTrackerRef.current);
+        },
+      };
+      pendingConfirmationRef.current = confirmation;
+      setPendingConfirmation(confirmation);
     };
+
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [clearAllDirtySourcesSync]);
 
   useEffect(() => {
-    if (!formDirty) return;
+    if (!isAnyDirty) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = '';
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [formDirty]);
+  }, [isAnyDirty]);
 
-  const commitNavigation = useCallback((nextRoute: AppRoute) => {
-    const nextPath = routeToPath(nextRoute);
-    if (window.location.pathname !== nextPath) {
-      window.history.pushState(null, '', nextPath);
-    }
-    setFormDirty(false);
-    setFormError(null);
-    setRoute(nextRoute);
-    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-  }, []);
+  const commitNavigation = useCallback(
+    (nextRoute: AppRoute) => {
+      const nextPath = routeToPath(nextRoute);
+      if (window.location.pathname !== nextPath) {
+        const { nextTracker, pushedIndex } = advanceHistoryTrackerOnPush(
+          historyTrackerRef.current,
+        );
+        historyTrackerRef.current = nextTracker;
+        window.history.pushState({ [HISTORY_INDEX_STATE_KEY]: pushedIndex }, '', nextPath);
+      }
+      clearAllDirtySourcesSync();
+      setFormError(null);
+      setRoute(nextRoute);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    },
+    [clearAllDirtySourcesSync],
+  );
 
   const handleNavigate = useCallback(
     (nextRoute: AppRoute) => {
-      if (formDirty) {
-        setPendingRoute(nextRoute);
+      if (routeToPath(nextRoute) === routeToPath(routeRef.current)) {
+        return;
+      }
+      if (dirtySourcesRef.current.size > 0) {
+        requestConfirmDiscard(
+          () => {
+            commitNavigation(nextRoute);
+          },
+          {
+            description:
+              'You have unsaved changes in this workspace. Leaving now will discard your edits.',
+          },
+        );
         return;
       }
       commitNavigation(nextRoute);
     },
-    [formDirty, commitNavigation],
+    [commitNavigation, requestConfirmDiscard],
   );
 
   // Track brand workspace access when entering a brand workspace
@@ -189,7 +354,7 @@ export function App() {
     setFormError(null);
     try {
       const { brand } = await api.createBrand(input);
-      setFormDirty(false);
+      clearAllDirtySourcesSync();
       await refreshOverview();
       showToast('success', `${brand.brandName} created and saved.`);
       commitNavigation({
@@ -215,7 +380,7 @@ export function App() {
     setFormError(null);
     try {
       const { brand } = await api.updateBrand(brandId, input);
-      setFormDirty(false);
+      clearAllDirtySourcesSync();
       await refreshOverview();
       showToast('success', `Updated ${brand.brandName}.`);
       commitNavigation(redirectRoute);
@@ -236,7 +401,7 @@ export function App() {
       const deletedId = brandToDelete.id;
       await api.deleteBrand(deletedId);
       setBrandToDelete(null);
-      setFormDirty(false);
+      clearAllDirtySourcesSync();
       await refreshOverview();
       showToast('success', `Deleted ${deletedName}.`);
       if (
@@ -332,12 +497,6 @@ export function App() {
           { label: 'Dashboard', route: { view: 'dashboard' } as AppRoute },
           { label: 'Settings' },
         ];
-      case 'phase2a-verify':
-        return [
-          { label: 'Dashboard', route: { view: 'dashboard' } as AppRoute },
-          { label: 'Settings', route: { view: 'settings' } as AppRoute },
-          { label: 'Phase 2A Verification' },
-        ];
     }
   }, [route, activeBrand]);
 
@@ -358,14 +517,35 @@ export function App() {
   if (!auth.session) return <LoginView />;
 
   return (
-    <>
+    <VoiceRecordingProvider
+      activeBrandId={activeBrand?.id ?? null}
+      activeBrandName={activeBrand?.brandName ?? null}
+      activeBrandIndustry={activeBrand?.industry ?? null}
+    >
       <AppShell
         currentRoute={route}
         breadcrumbs={breadcrumbs}
         primaryAction={topBarAction}
         profile={profile}
         onNavigate={handleNavigate}
-        onSignOut={() => void auth.signOut()}
+        onSignOut={() => {
+          if (dirtySourcesRef.current.size > 0) {
+            requestConfirmDiscard(
+              () => {
+                clearAllDirtySourcesSync();
+                void auth.signOut();
+              },
+              {
+                title: 'Discard unsaved changes and sign out?',
+                description:
+                  'You have unsaved changes. Signing out now will discard your edits.',
+                confirmLabel: 'Discard & Sign Out',
+              },
+            );
+            return;
+          }
+          void auth.signOut();
+        }}
       >
         <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
 
@@ -393,7 +573,7 @@ export function App() {
             mode="create"
             submitting={submitting}
             serverError={formError}
-            onDirtyChange={setFormDirty}
+            onDirtyChange={handleBrandFormDirtyChange}
             onSubmit={handleCreateBrand}
             onCancel={() =>
               handleNavigate(
@@ -413,7 +593,7 @@ export function App() {
                 initialBrand={activeBrand}
                 submitting={submitting}
                 serverError={formError}
-                onDirtyChange={setFormDirty}
+                onDirtyChange={handleBrandFormDirtyChange}
                 onSubmit={(input) =>
                   handleUpdateBrand(activeBrand.id, input, {
                     view: 'brand-workspace',
@@ -483,7 +663,8 @@ export function App() {
                 }}
                 onToast={showToast}
                 onRequestDelete={(brand) => setBrandToDelete(brand)}
-                onDirtyChange={setFormDirty}
+                onDirtySourceChange={setDirtySource}
+                onRequestConfirmDiscard={requestConfirmDiscard}
               />
             ) : (
               <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
@@ -522,20 +703,6 @@ export function App() {
             profile={profile}
             storage={storage}
             onSaveProfile={handleSaveProfile}
-            onOpenPhase2AVerify={() => handleNavigate({ view: 'phase2a-verify' })}
-          />
-        )}
-
-        {route.view === 'phase2a-verify' && (
-          <Phase2AVerifyView
-            brands={brands}
-            ownerUserId={auth.session.user.id}
-            onRefreshBrands={async () => {
-              const { brands: nextBrands } = await api.listBrands();
-              setBrands(nextBrands);
-              return nextBrands;
-            }}
-            onNavigate={handleNavigate}
           />
         )}
       </AppShell>
@@ -556,22 +723,29 @@ export function App() {
 
       {/* Unsaved Changes Confirmation Modal */}
       <ConfirmDialog
-        open={Boolean(pendingRoute)}
-        title="Discard unsaved changes?"
-        description="You have unsaved changes in this brand form. Leaving now will discard your edits."
-        confirmLabel="Discard Changes"
-        cancelLabel="Continue Editing"
+        open={Boolean(pendingConfirmation)}
+        title={pendingConfirmation?.title ?? 'Discard unsaved changes?'}
+        description={
+          pendingConfirmation?.description ??
+          'You have unsaved changes. Leaving now will discard your edits.'
+        }
+        confirmLabel={pendingConfirmation?.confirmLabel ?? 'Discard Changes'}
+        cancelLabel={pendingConfirmation?.cancelLabel ?? 'Continue Editing'}
         variant="primary"
         onConfirm={() => {
-          if (pendingRoute) {
-            const target = pendingRoute;
-            setPendingRoute(null);
-            commitNavigation(target);
-          }
+          const current = pendingConfirmationRef.current;
+          pendingConfirmationRef.current = null;
+          setPendingConfirmation(null);
+          current?.onConfirm();
         }}
-        onCancel={() => setPendingRoute(null)}
+        onCancel={() => {
+          const current = pendingConfirmationRef.current;
+          pendingConfirmationRef.current = null;
+          setPendingConfirmation(null);
+          current?.onCancel?.();
+        }}
       />
-    </>
+    </VoiceRecordingProvider>
   );
 }
 

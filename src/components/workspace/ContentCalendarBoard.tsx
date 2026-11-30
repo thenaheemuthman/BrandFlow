@@ -1,5 +1,5 @@
-import { useMemo } from 'react';
-import { Copy, Pencil, Plus, Trash2 } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Copy, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
   CalendarWorkflowStatus,
   ContentCalendar,
@@ -57,6 +57,11 @@ export function ContentCalendarBoard({
   onDuplicateItem,
   onRequestDeleteItem,
 }: ContentCalendarBoardProps) {
+  const [expandedDayCell, setExpandedDayCell] = useState<{
+    isoDate: string;
+    items: ContentCalendarItem[];
+  } | null>(null);
+
   const monthlyCells = useMemo(
     () => buildMonthlyCalendarGrid(calendar, items),
     [calendar, items],
@@ -148,7 +153,8 @@ export function ContentCalendarBoard({
                     {overflowCount > 0 && (
                       <button
                         type="button"
-                        onClick={() => onSelectItem(cell.items[2])}
+                        aria-label={`View all ${cell.items.length} entries for ${formatCalendarDisplayDate(cell.isoDate)}`}
+                        onClick={() => setExpandedDayCell({ isoDate: cell.isoDate, items: cell.items })}
                         className="w-full rounded px-2 py-1 text-left text-xs font-medium text-indigo-600 hover:bg-indigo-50"
                       >
                         +{overflowCount} more scheduled
@@ -160,6 +166,69 @@ export function ContentCalendarBoard({
             })}
           </div>
         </div>
+
+        {/* Day Overview Modal for Overflow Navigation */}
+        {expandedDayCell && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="day-overview-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+          >
+            <div className="w-full max-w-lg rounded-xl bg-white shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+              <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 bg-slate-50">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
+                    Day Schedule Overview
+                  </p>
+                  <h3 id="day-overview-title" className="text-base font-semibold text-slate-900">
+                    {formatCalendarDisplayDate(expandedDayCell.isoDate)} ({expandedDayCell.items.length} entries)
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExpandedDayCell(null)}
+                  aria-label="Close day overview"
+                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-200 hover:text-slate-900"
+                >
+                  <X className="h-5 w-5" strokeWidth={1.75} />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-3">
+                {expandedDayCell.items.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 transition-colors hover:border-indigo-300"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <span className={`h-2 w-2 rounded-full ${STATUS_DOT_COLOR[item.workflowStatus]}`} />
+                        <span className="font-medium text-slate-700">{item.platform}</span>
+                        <span>·</span>
+                        <span>{STATUS_LABEL_MAP[item.workflowStatus]}</span>
+                      </div>
+                      <p className="mt-1 text-sm font-semibold text-slate-900">{item.title}</p>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        {item.contentPillar} · {item.contentFormat}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectItem(item);
+                        setExpandedDayCell(null);
+                      }}
+                      className="inline-flex min-h-[36px] items-center justify-center rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 whitespace-nowrap shrink-0"
+                    >
+                      Open Entry
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Mobile stacked day view (prevents horizontal overflow on narrow screens) */}
         <div className="divide-y divide-slate-200 md:hidden">

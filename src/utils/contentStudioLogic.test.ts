@@ -15,15 +15,25 @@ import {
   buildDuplicateAssetInput,
   buildStudioGenerateVariables,
   buildStudioRefineVariables,
+  computeStudioAdaptationTargetPlatform,
   computeStudioStats,
   createEmptyAssetBody,
   extractStudioApprovedContext,
+  fetchStudioWorkspaceSnapshot,
   filterContentAssets,
   formatAssetAsPlainText,
   getPlatformCreativeGuidance,
+  getStudioHandoffIdentityKey,
   inferFormatCategoryFromLabel,
+  isAssetNotFoundError,
+  reconcileAssetsAfterUpsert,
+  reconcileStateAfterAssetMissingOrDeleted,
   requiresVersionSnapshotOnBodyEdit,
+  resetStudioEditorRefinementState,
+  shouldProcessStudioHandoff,
+  shouldReloadStudioWorkspace,
   validateContentStudioHandoffPayload,
+  type StudioWorkspaceFetcher,
 } from './contentStudioLogic.ts';
 
 function makeBrand(overrides: Partial<Brand> = {}): Brand {
@@ -414,3 +424,338 @@ test('approved snapshot protection, duplication, filtering, stats, and plain tex
   const articleText = formatAssetAsPlainText(asset2);
   assert.match(articleText, /## The Shift/);
 });
+
+test('DEF-01: workspace reload and handoff guards prevent unnecessary reloads and duplicate handoff triggers', () => {
+  const brand = makeBrand();
+  const handoff = makeHandoff({
+    brandId: brand.id,
+    calendarId: 'cal-1',
+    calendarItemId: 'item-1',
+    title: '5 Positioning Mistakes',
+  });
+
+  // Same brandId must not trigger workspace reload even when parent brand object / callbacks re-create
+  assert.equal(shouldReloadStudioWorkspace(brand.id, brand.id), false);
+  assert.equal(shouldReloadStudioWorkspace(null, brand.id), true);
+  assert.equal(shouldReloadStudioWorkspace(brand.id, '22222222-2222-4222-8222-222222222222'), true);
+
+  // Handoff must wait until workspace finishes loading matching brand
+  assert.equal(
+    shouldProcessStudioHandoff({
+      loading: true,
+      loadedBrandId: null,
+      brandId: brand.id,
+      initialHandoff: handoff,
+      processedHandoffRefCurrent: null,
+      processedHandoffKey: null,
+    }).shouldProcess,
+    false,
+  );
+
+  // Processes once when loaded
+  const firstCheck = shouldProcessStudioHandoff({
+    loading: false,
+    loadedBrandId: brand.id,
+    brandId: brand.id,
+    initialHandoff: handoff,
+    processedHandoffRefCurrent: null,
+    processedHandoffKey: null,
+  });
+  assert.equal(firstCheck.shouldProcess, true);
+  assert.equal(firstCheck.handoffKey, getStudioHandoffIdentityKey(handoff));
+
+  // Same reference or same key does not re-trigger on re-render
+  assert.equal(
+    shouldProcessStudioHandoff({
+      loading: false,
+      loadedBrandId: brand.id,
+      brandId: brand.id,
+      initialHandoff: handoff,
+      processedHandoffRefCurrent: handoff,
+      processedHandoffKey: firstCheck.handoffKey,
+    }).shouldProcess,
+    false,
+  );
+  assert.equal(
+    shouldProcessStudioHandoff({
+      loading: false,
+      loadedBrandId: brand.id,
+      brandId: brand.id,
+      initialHandoff: { ...handoff },
+      processedHandoffRefCurrent: null,
+      processedHandoffKey: firstCheck.handoffKey,
+    }).shouldProcess,
+    false,
+  );
+
+  // After clearing (null), a fresh distinct handoff processes cleanly
+  const secondHandoff = makeHandoff({
+    brandId: brand.id,
+    calendarId: 'cal-1',
+    calendarItemId: 'item-2',
+    title: 'Second Entry',
+  });
+  assert.equal(
+    shouldProcessStudioHandoff({
+      loading: false,
+      loadedBrandId: brand.id,
+      brandId: brand.id,
+      initialHandoff: secondHandoff,
+      processedHandoffRefCurrent: null,
+      processedHandoffKey: null,
+    }).shouldProcess,
+    true,
+  );
+});
+
+test('DEF-01: state reconciliation updates active/saved assets in place and recovers from deleted/404 assets', () => {
+  const asset1 = makeAsset({ id: 'asset-1', brandId: 'b1', title: 'Asset One', currentVersionNumber: 1 });
+  const asset2 = makeAsset({ id: 'asset-2', brandId: 'b1', title: 'Asset Two', currentVersionNumber: 1 });
+  const asset1Updated = makeAsset({
+    id: 'asset-1',
+    brandId: 'b1',
+    title: 'Asset One Refined',
+    workflowStatus: 'approved',
+    currentVersionNumber: 2,
+  });
+
+  // Update preserves list membership without duplicating
+  const updatedList = reconcileAssetsAfterUpsert([asset2, asset1], asset1Updated);
+  assert.deepEqual(updatedList.map((a) => `${a.id}:${a.currentVersionNumber}`), ['asset-2:1', 'asset-1:2']);
+
+  // New asset prepends cleanly
+  const asset3 = makeAsset({ id: 'asset-3', brandId: 'b1', title: 'Asset Three' });
+  const prepended = reconcileAssetsAfterUpsert(updatedList, asset3);
+  assert.deepEqual(prepended.map((a) => a.id), ['asset-3', 'asset-2', 'asset-1']);
+
+  // Missing active asset clears editor and shows composer cleanly
+  const missingActive = reconcileStateAfterAssetMissingOrDeleted({
+    assets: prepended,
+    activeAssetId: 'asset-1',
+    missingAssetId: 'asset-1',
+  });
+  assert.deepEqual(missingActive.assets.map((a) => a.id), ['asset-3', 'asset-2']);
+  assert.equal(missingActive.shouldClearActiveAsset, true);
+  assert.equal(missingActive.shouldShowComposer, true);
+
+  // Missing non-active asset preserves active editor selection
+  const missingOther = reconcileStateAfterAssetMissingOrDeleted({
+    assets: prepended,
+    activeAssetId: 'asset-3',
+    missingAssetId: 'asset-2',
+  });
+  assert.deepEqual(missingOther.assets.map((a) => a.id), ['asset-3', 'asset-1']);
+  assert.equal(missingOther.shouldClearActiveAsset, false);
+  assert.equal(missingOther.shouldShowComposer, null);
+
+  // Not-found error helper classifies 404/not-found without false-positiving transient 500s
+  assert.equal(isAssetNotFoundError({ status: 404, message: 'Gone' }), true);
+  assert.equal(isAssetNotFoundError(new Error('Content asset does not exist')), true);
+  assert.equal(isAssetNotFoundError(new Error('HTTP 404 Not Found')), true);
+  assert.equal(isAssetNotFoundError(new Error('Internal server error')), false);
+});
+
+test('DEF-01: fetchStudioWorkspaceSnapshot discards stale async responses, respects pending handoffs, and handles missing preferred assets', async () => {
+  const brand = makeBrand();
+  const baseAsset = makeAsset({ id: 'asset-1', brandId: brand.id, title: 'Saved Asset' });
+  const foreignAsset = makeAsset({ id: 'foreign-asset', brandId: 'other-brand', title: 'Foreign Asset' });
+
+  let getContentAssetCalls = 0;
+  const fetcher: StudioWorkspaceFetcher = {
+    listStrategyModules: async () => ({ modules: [] }),
+    listContentCalendars: async () => ({ calendars: [] }),
+    listContentAssets: async () => ({ assets: [foreignAsset, baseAsset] }),
+    getContentCalendar: async () => {
+      throw new Error('Unexpected calendar fetch');
+    },
+    getContentAsset: async (_b, assetId) => {
+      getContentAssetCalls += 1;
+      if (assetId === 'asset-1') {
+        throw new Error('404 Not Found');
+      }
+      return { asset: { ...baseAsset, versions: [] } };
+    },
+  };
+
+  // 1. Pending handoff skips auto-opening first asset
+  const withHandoff = await fetchStudioWorkspaceSnapshot({
+    brandId: brand.id,
+    getBrandSnapshot: () => brand,
+    requestSeq: 1,
+    isLatestSeq: (seq) => seq === 1,
+    fetcher,
+    hasValidPendingHandoff: true,
+  });
+  assert.equal(withHandoff.status, 'loaded');
+  if (withHandoff.status === 'loaded') {
+    assert.equal(getContentAssetCalls, 0);
+    assert.equal(withHandoff.assets.length, 1);
+    assert.equal(withHandoff.assets[0].id, 'asset-1');
+    assert.equal(withHandoff.showComposer, true);
+  }
+
+  // 2. When preferred asset returns 404, workspace still loads cleanly without it
+  const missingPreferred = await fetchStudioWorkspaceSnapshot({
+    brandId: brand.id,
+    getBrandSnapshot: () => brand,
+    requestSeq: 2,
+    isLatestSeq: (seq) => seq === 2,
+    fetcher,
+    hasValidPendingHandoff: false,
+  });
+  assert.equal(missingPreferred.status, 'loaded');
+  if (missingPreferred.status === 'loaded') {
+    assert.equal(getContentAssetCalls, 1);
+    assert.equal(missingPreferred.activeAsset, null);
+    assert.equal(missingPreferred.assets.length, 0);
+    assert.equal(missingPreferred.showComposer, true);
+  }
+
+  // 3. Superseded request sequence returns 'stale' and prevents stale cross-brand overwrite
+  let activeSeq = 3;
+  const staleResult = await fetchStudioWorkspaceSnapshot({
+    brandId: brand.id,
+    getBrandSnapshot: () => brand,
+    requestSeq: 3,
+    isLatestSeq: (seq) => {
+      const current = activeSeq;
+      activeSeq = 4; // Simulate brand switch before resolution completes
+      return seq === current;
+    },
+    fetcher,
+    hasValidPendingHandoff: false,
+  });
+  assert.equal(staleResult.status, 'stale');
+});
+
+test('DEF-04: fetchStudioWorkspaceSnapshot supports multiple calendars, filters archived calendars, handles partial fetch failures, and prevents duplicates', async () => {
+  const brand = makeBrand();
+  const baseItem = {
+    id: 'item-1',
+    brandId: brand.id,
+    calendarId: 'cal-1',
+    scheduledDate: '2026-12-01',
+    suggestedTime: '09:00 AM',
+    platform: 'LinkedIn',
+    title: 'LinkedIn Post',
+    contentPillar: 'Pillar',
+    contentTheme: 'Theme',
+    contentFormat: 'Post',
+    contentSeries: '',
+    targetAudience: 'Audience',
+    audiencePainPoint: '',
+    contentObjective: 'Objective',
+    relatedMarketingObjective: '',
+    coreMessage: 'Core message',
+    suggestedAngle: '',
+    intendedCta: '',
+    relevantKpi: '',
+    productionNotes: '',
+    workflowStatus: 'planned' as const,
+    batchIndex: null,
+    source: 'ai_generated' as const,
+    sortOrder: 1,
+    createdAt: '2026-11-21T00:00:00Z',
+    updatedAt: '2026-11-21T00:00:00Z',
+  };
+
+  const fetcher: StudioWorkspaceFetcher = {
+    listStrategyModules: async () => ({ modules: [] }),
+    listContentCalendars: async () => ({
+      calendars: [
+        { id: 'cal-1', brandId: brand.id, userId: 'u1', name: 'Active Cal 1', status: 'active', startDate: '2026-12-01', endDate: '2026-12-31', durationDays: 31, settings: {} as any, createdAt: '', updatedAt: '' },
+        { id: 'cal-2', brandId: brand.id, userId: 'u1', name: 'Active Cal 2', status: 'active', startDate: '2026-12-01', endDate: '2026-12-31', durationDays: 31, settings: {} as any, createdAt: '', updatedAt: '' },
+        { id: 'cal-archived', brandId: brand.id, userId: 'u1', name: 'Archived Cal', status: 'archived', startDate: '2026-11-01', endDate: '2026-11-30', durationDays: 30, settings: {} as any, createdAt: '', updatedAt: '' },
+      ] as any,
+    }),
+    listContentAssets: async () => ({ assets: [] }),
+    getContentCalendar: async (_b, calendarId) => {
+      if (calendarId === 'cal-1') {
+        return {
+          calendar: {
+            id: 'cal-1',
+            brandId: brand.id,
+            userId: 'u1',
+            name: 'Active Cal 1',
+            status: 'active',
+            startDate: '2026-12-01',
+            endDate: '2026-12-31',
+            durationDays: 31,
+            settings: {} as any,
+            createdAt: '',
+            updatedAt: '',
+            items: [baseItem, { ...baseItem, id: 'item-1' }],
+          } as any,
+        };
+      }
+      if (calendarId === 'cal-2') {
+        return {
+          calendar: {
+            id: 'cal-2',
+            brandId: brand.id,
+            userId: 'u1',
+            name: 'Active Cal 2',
+            status: 'active',
+            startDate: '2026-12-01',
+            endDate: '2026-12-31',
+            durationDays: 31,
+            settings: {} as any,
+            createdAt: '',
+            updatedAt: '',
+            items: [{ ...baseItem, id: 'item-3', title: 'Cal 2 Post' }],
+          } as any,
+        };
+      }
+      // Simulate partial fetch failure for any other calendar
+      throw new Error('Calendar fetch failure');
+    },
+    getContentAsset: async () => ({ asset: null }),
+  };
+
+  const result = await fetchStudioWorkspaceSnapshot({
+    brandId: brand.id,
+    getBrandSnapshot: () => brand,
+    requestSeq: 1,
+    isLatestSeq: (seq) => seq === 1,
+    fetcher,
+    hasValidPendingHandoff: false,
+  });
+
+  assert.equal(result.status, 'loaded');
+  if (result.status === 'loaded') {
+    assert.ok(result.calendarWithItems);
+    // Should combine cal-1 and cal-2, ignore archived, deduplicate item IDs, and annotate titles when multiple calendars exist
+    const items = result.calendarWithItems.items;
+    assert.equal(items.length, 2);
+    assert.equal(items[0].id, 'item-1');
+    assert.match(items[1].title, /Cal 2 Post.*\[Active Cal 2\]/);
+  }
+});
+
+test('DEF-12: computeStudioAdaptationTargetPlatform and resetStudioEditorRefinementState reset refinement state cleanly', () => {
+  // Case 1: Selects an approved platform different from current asset platform
+  const target1 = computeStudioAdaptationTargetPlatform('LinkedIn', ['LinkedIn', 'Instagram', 'Twitter']);
+  assert.equal(target1, 'Instagram');
+
+  // Case 2: When approved platform only contains the current platform, picks an appropriate alternative fallback
+  const target2 = computeStudioAdaptationTargetPlatform('LinkedIn', ['LinkedIn']);
+  assert.notEqual(target2.toLowerCase(), 'linkedin');
+  assert.equal(target2, 'Instagram');
+
+  // Case 3: When asset platform is Instagram, fallback picks LinkedIn
+  const target3 = computeStudioAdaptationTargetPlatform('Instagram', []);
+  assert.equal(target3, 'LinkedIn');
+
+  // Case 4: resetStudioEditorRefinementState resets all refinement fields and sets targetPlatform based on new asset
+  const resetState = resetStudioEditorRefinementState({
+    assetPlatform: 'LinkedIn',
+    assetToneOfVoice: 'Confident Authority',
+    approvedPlatforms: ['LinkedIn', 'X / Twitter'],
+  });
+  assert.equal(resetState.targetPlatform, 'X / Twitter');
+  assert.equal(resetState.expandedRefineAction, null);
+  assert.equal(resetState.refineInstructions, '');
+  assert.equal(resetState.selectedSectionText, '');
+  assert.equal(resetState.targetTone, 'Confident Authority');
+});
+

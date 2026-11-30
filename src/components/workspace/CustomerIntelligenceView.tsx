@@ -24,6 +24,7 @@ import { api } from '../../services/api';
 import { executeBrandPrompt } from '../../services/promptExecution';
 import type { Brand, BrandStrategyModule, ModuleStatus } from '../../types/brand';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { VoiceTextarea } from '../voice';
 import { FOUNDATION_SECTIONS } from '../../utils/brandFoundationLogic';
 import { MESSAGING_SECTIONS } from '../../utils/brandMessagingLogic';
 import {
@@ -55,6 +56,9 @@ import {
   type CustomerPersonaItem,
 } from '../../utils/customerIntelligenceLogic';
 
+import { buildCustomerIntelligenceSnapshot } from '../../utils/unsavedChanges';
+import { useTrackedDraftState } from '../../utils/useUnsavedDraft';
+
 interface CustomerIntelligenceViewProps {
   brand: Brand;
   onModuleSaved: (module: BrandStrategyModule) => void | Promise<void>;
@@ -62,6 +66,7 @@ interface CustomerIntelligenceViewProps {
   onNavigateToBrandFoundation: () => void;
   onNavigateToBrandMessaging: () => void;
   onNavigateToBrandSettings: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function createEntityId(prefix: string): string {
@@ -78,10 +83,21 @@ export function CustomerIntelligenceView({
   onNavigateToBrandFoundation,
   onNavigateToBrandMessaging,
   onNavigateToBrandSettings,
+  onDirtyChange,
 }: CustomerIntelligenceViewProps) {
-  const [intel, setIntel] = useState<CustomerIntelligenceState>(() =>
-    createInitialCustomerIntelligenceState(brand),
-  );
+  const {
+    state: intel,
+    setDraftState: setIntel,
+    markBaseline,
+    clearBaseline,
+    getSaveContext,
+    reconcileSaved,
+  } = useTrackedDraftState({
+    initialState: () => createInitialCustomerIntelligenceState(brand),
+    brandId: brand.id,
+    buildSnapshot: buildCustomerIntelligenceSnapshot,
+    onDirtyChange,
+  });
   const [strategyModules, setStrategyModules] = useState<BrandStrategyModule[]>([]);
   const [moduleStatus, setModuleStatus] = useState<ModuleStatus>(
     brand.moduleStatuses.customerIntelligence ?? 'not_started',
@@ -126,6 +142,7 @@ export function CustomerIntelligenceView({
     setMissingInfoNotice(null);
     setPersonaErrorsMap({});
     setInterestErrorsMap({});
+    clearBaseline();
 
     api
       .listStrategyModules(brand.id)
@@ -147,7 +164,7 @@ export function CustomerIntelligenceView({
           existingCi,
           readinessCheck?.dependencyEvaluation.upstreamSnapshot ?? null,
         );
-        setIntel(hydrated);
+        markBaseline(hydrated);
         setModuleStatus(
           existingCi?.status ??
             brand.moduleStatuses.customerIntelligence ??
@@ -168,7 +185,7 @@ export function CustomerIntelligenceView({
       .catch((err) => {
         if (cancelled) return;
         setStrategyModules([]);
-        setIntel(createInitialCustomerIntelligenceState(brand));
+        clearBaseline(createInitialCustomerIntelligenceState(brand));
         setLoadError(
           err instanceof Error
             ? err.message
@@ -182,7 +199,7 @@ export function CustomerIntelligenceView({
     return () => {
       cancelled = true;
     };
-  }, [brand.id]);
+  }, [brand.id, clearBaseline, markBaseline]);
 
   const personaReadiness = useMemo(() => {
     try {
@@ -243,6 +260,7 @@ export function CustomerIntelligenceView({
     requestedStatus: ModuleStatus,
     successMessage?: string,
   ): Promise<boolean> => {
+    const saveContext = getSaveContext();
     setSaving(true);
     try {
       const payload = buildCustomerIntelligenceUpsertPayload(
@@ -250,7 +268,7 @@ export function CustomerIntelligenceView({
         requestedStatus,
       );
       const { module } = await api.upsertStrategyModule(
-        brand.id,
+        saveContext.requestBrandId,
         'customerIntelligence',
         payload,
       );
@@ -260,7 +278,10 @@ export function CustomerIntelligenceView({
         personaReadiness.dependencyEvaluation.upstreamSnapshot ??
           nextState.upstreamSnapshot,
       );
-      setIntel(refreshed);
+      const outcome = reconcileSaved(refreshed, saveContext);
+      if (outcome.status === 'stale_brand') {
+        return false;
+      }
       setModuleStatus(module.status);
       setStrategyModules((prev) => [
         ...prev.filter((m) => m.moduleKey !== 'customerIntelligence'),
@@ -1478,13 +1499,16 @@ export function CustomerIntelligenceView({
                           >
                             Persona Summary *
                           </label>
-                          <textarea
+                          <VoiceTextarea
                             id={`persona-summary-${persona.id}`}
                             rows={2}
                             value={persona.summary}
-                            onChange={(e) =>
-                              updatePersona(persona.id, { summary: e.target.value })
+                            onValueChange={(next) =>
+                              updatePersona(persona.id, { summary: next })
                             }
+                            voiceLabel={persona.name ? `Persona Summary: ${persona.name}` : 'Buyer Persona Summary'}
+                            voiceModule="Customer Intelligence"
+                            voiceBrandId={brand.id}
                             placeholder="Summarize who this customer is, what situation triggers them to evaluate solutions, and what outcome they care about."
                             className={inputClass(Boolean(errs.summary))}
                           />

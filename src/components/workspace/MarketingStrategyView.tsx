@@ -86,6 +86,9 @@ import {
   TacticsPanel,
 } from './MarketingStrategyPanels';
 
+import { buildMarketingStrategySnapshot } from '../../utils/unsavedChanges';
+import { useTrackedDraftState } from '../../utils/useUnsavedDraft';
+
 interface MarketingStrategyViewProps {
   brand: Brand;
   onModuleSaved: (module: BrandStrategyModule) => void | Promise<void>;
@@ -94,6 +97,7 @@ interface MarketingStrategyViewProps {
   onNavigateToBrandMessaging: () => void;
   onNavigateToCustomerIntelligence: () => void;
   onNavigateToBrandSettings: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type RegenTarget = 'goalsObjectives' | 'channelsTactics' | 'kpis' | 'roadmap';
@@ -121,10 +125,21 @@ export function MarketingStrategyView({
   onNavigateToBrandMessaging,
   onNavigateToCustomerIntelligence,
   onNavigateToBrandSettings,
+  onDirtyChange,
 }: MarketingStrategyViewProps) {
-  const [strategy, setStrategy] = useState<MarketingStrategyState>(() =>
-    createInitialMarketingStrategyState(brand),
-  );
+  const {
+    state: strategy,
+    setDraftState: setStrategy,
+    markBaseline,
+    clearBaseline,
+    getSaveContext,
+    reconcileSaved,
+  } = useTrackedDraftState({
+    initialState: () => createInitialMarketingStrategyState(brand),
+    brandId: brand.id,
+    buildSnapshot: buildMarketingStrategySnapshot,
+    onDirtyChange,
+  });
   const [strategyModules, setStrategyModules] = useState<BrandStrategyModule[]>([]);
   const [moduleStatus, setModuleStatus] = useState<ModuleStatus>(
     brand.moduleStatuses.marketingStrategy ?? 'not_started',
@@ -158,6 +173,7 @@ export function MarketingStrategyView({
     setMissingInfoNotice(null);
     setErrorsMap({});
     setEditingIds({});
+    clearBaseline();
 
     api
       .listStrategyModules(brand.id)
@@ -178,7 +194,7 @@ export function MarketingStrategyView({
           existingMs,
           readiness?.dependencyEvaluation.upstreamSnapshot ?? null,
         );
-        setStrategy(hydrated);
+        markBaseline(hydrated);
         setModuleStatus(
           existingMs?.status ?? brand.moduleStatuses.marketingStrategy ?? 'not_started',
         );
@@ -192,7 +208,7 @@ export function MarketingStrategyView({
       .catch((err) => {
         if (cancelled) return;
         setStrategyModules([]);
-        setStrategy(createInitialMarketingStrategyState(brand));
+        clearBaseline(createInitialMarketingStrategyState(brand));
         setLoadError(
           err instanceof Error
             ? err.message
@@ -206,7 +222,7 @@ export function MarketingStrategyView({
     return () => {
       cancelled = true;
     };
-  }, [brand.id]);
+  }, [brand.id, clearBaseline, markBaseline]);
 
   const goalsReadiness = useMemo(() => {
     try {
@@ -292,11 +308,12 @@ export function MarketingStrategyView({
     requestedStatus: ModuleStatus,
     successMessage?: string,
   ): Promise<boolean> => {
+    const saveContext = getSaveContext();
     setSaving(true);
     try {
       const payload = buildMarketingStrategyUpsertPayload(nextState, requestedStatus);
       const { module } = await api.upsertStrategyModule(
-        brand.id,
+        saveContext.requestBrandId,
         'marketingStrategy',
         payload,
       );
@@ -305,7 +322,10 @@ export function MarketingStrategyView({
         module,
         goalsReadiness.dependencyEvaluation.upstreamSnapshot ?? nextState.upstreamSnapshot,
       );
-      setStrategy(refreshed);
+      const outcome = reconcileSaved(refreshed, saveContext);
+      if (outcome.status === 'stale_brand') {
+        return false;
+      }
       setModuleStatus(module.status);
       setStrategyModules((prev) => [
         ...prev.filter((m) => m.moduleKey !== 'marketingStrategy'),
