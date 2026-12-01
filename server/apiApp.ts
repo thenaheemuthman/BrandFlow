@@ -52,6 +52,7 @@ import {
   evaluateContentLengthCompliance,
   resolveContentLengthTarget,
 } from '../src/utils/contentLengthSpec.ts';
+import { mergeExpandedStudioAsset } from '../src/utils/contentStudioLogic.ts';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -328,7 +329,11 @@ export function createApiApp(options?: CreateApiAppOptions) {
   const app = express();
   const generateAi: GeminiGenerateFn =
     options?.generateAiContent ??
-    ((input, diagnostics) => generateGeminiContent(input, { diagnostics }));
+    ((input, diagnostics) =>
+      generateGeminiContent(input, {
+        diagnostics,
+        ...(diagnostics?.timeoutMs ? { timeoutMs: diagnostics.timeoutMs } : {}),
+      }));
   const transcribeVoice: GeminiVoiceTranscribeFn =
     options?.transcribeVoiceAudio ??
     ((input, diagnostics) => transcribeAndRefineAudio(input, { diagnostics }));
@@ -664,7 +669,11 @@ export function createApiApp(options?: CreateApiAppOptions) {
         ? await storage.listBrandModules(brandId)
         : [];
 
-      const runAi = (aiRequest: Parameters<typeof validateAiGenerateBody>[0], stage: string) => {
+      const runAi = (
+        aiRequest: Parameters<typeof validateAiGenerateBody>[0],
+        stage: string,
+        timeoutMs?: number,
+      ) => {
         const { data, error } = validateAiGenerateBody(aiRequest);
         if (error || !data) {
           throw new PromptCompilationError(error ?? 'Compiled prompt failed server validation.');
@@ -674,6 +683,7 @@ export function createApiApp(options?: CreateApiAppOptions) {
           brandId,
           promptId,
           stage,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });
       };
 
@@ -733,6 +743,21 @@ export function createApiApp(options?: CreateApiAppOptions) {
 
         if (canRunBoundedExpansion) {
           const targetSpec = resolveContentLengthTarget(studioOpts);
+          const expansionTimeoutMs = Math.min(
+            DEFAULT_AI_TIMEOUT_MS,
+            Math.max(16_000, remainingBudgetMs - 1_500),
+          );
+          const perSectionTarget =
+            targetSpec.contentLength === 'short'
+              ? '130–170'
+              : targetSpec.contentLength === 'long'
+                ? '240–300'
+                : '180–230';
+          const expansionInstruction =
+            targetSpec.formatCategory === 'long_form_article'
+              ? `The initial ${targetSpec.targetLabel} long-form article measured ${initialEval.wordCount} words across ${initialEval.sectionCount ?? 0} sections, below the ${targetSpec.targetRangeHint} target. Expand every existing articleSections item into multiple well-developed paragraphs (~${perSectionTarget} words per section) and add new distinct sections up to ${targetSpec.maxSections ?? 5} sections while preserving the title and thesis. Keep structured articleSections populated (never flatten into mainCopy) and use only verified brand specifics — never fluff, repetition, or invented facts.`
+              : `The initial ${targetSpec.targetLabel} draft measured ${initialEval.wordCount} words, below the ${targetSpec.targetRangeHint} target. Substantially deepen and expand the draft to satisfy ${targetSpec.structuralRule} using concrete sub-points, verified brand specifics, and practical reasoning — never fluff, repetition, or invented facts.`;
+
           try {
             const expansionResult = await executePrompt({
               promptId: 'content_studio_refine_asset',
@@ -745,20 +770,29 @@ export function createApiApp(options?: CreateApiAppOptions) {
                 refinementAction: 'expand',
                 targetPlatform: targetSpec.platform,
                 targetTone: studioOpts.toneOfVoice || 'Clear and audience-focused',
-                refinementInstructions: `The initial ${targetSpec.targetLabel} draft measured ${initialEval.wordCount} words, below the ${targetSpec.targetRangeHint} target. Substantially deepen and expand the draft to satisfy ${targetSpec.structuralRule} using concrete sub-points, verified brand specifics, and practical reasoning — never fluff, repetition, or invented facts.`,
+                refinementInstructions: expansionInstruction,
                 selectedSectionText: 'Not provided',
                 existingDraft: rawAsset,
               },
-              executeAi: (aiRequest) => runAi(aiRequest, 'expand_short_studio_draft'),
+              executeAi: (aiRequest) =>
+                runAi(aiRequest, 'expand_short_studio_draft', expansionTimeoutMs),
             });
 
             if (expansionResult.status === 'success' && isPlainRecord(expansionResult.output.asset)) {
-              const expandedAsset = expansionResult.output.asset as Record<string, unknown>;
+              const expandedAsset = mergeExpandedStudioAsset(
+                rawAsset,
+                expansionResult.output.asset as Record<string, unknown>,
+                studioOpts.formatCategory,
+              );
               const expandedEval = evaluateContentLengthCompliance(expandedAsset, studioOpts);
               const grewMeaningfully =
                 expandedEval.wordCount > initialEval.wordCount ||
-                (expandedEval.slideCount ?? 0) > (initialEval.slideCount ?? 0) ||
-                (expandedEval.sceneCount ?? 0) > (initialEval.sceneCount ?? 0);
+                ((expandedEval.sectionCount ?? 0) > (initialEval.sectionCount ?? 0) &&
+                  expandedEval.wordCount >= initialEval.wordCount) ||
+                ((expandedEval.slideCount ?? 0) > (initialEval.slideCount ?? 0) &&
+                  expandedEval.wordCount >= initialEval.wordCount) ||
+                ((expandedEval.sceneCount ?? 0) > (initialEval.sceneCount ?? 0) &&
+                  expandedEval.wordCount >= initialEval.wordCount);
               const rawExpandedFacts = expansionResult.output.suppliedFactsUsed;
               const hasFacts =
                 Array.isArray(rawExpandedFacts) && rawExpandedFacts.length > 0;
@@ -923,7 +957,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       const calendars = await resolveStorage(req).listContentCalendars(brandId);
       res.json({ calendars });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to load content calendars.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to load content calendars.',
+        'GET /api/brands/:id/calendars',
+      );
     }
   });
 
@@ -944,7 +983,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       );
       res.status(201).json({ calendar });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to create content calendar.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to create content calendar.',
+        'POST /api/brands/:id/calendars',
+      );
     }
   });
 
@@ -963,7 +1007,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ calendar });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to load content calendar.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to load content calendar.',
+        'GET /api/brands/:id/calendars/:calendarId',
+      );
     }
   });
 
@@ -990,7 +1039,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ calendar });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to update content calendar.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to update content calendar.',
+        'PATCH /api/brands/:id/calendars/:calendarId',
+      );
     }
   });
 
@@ -1009,7 +1063,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ deleted: true });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to delete content calendar.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to delete content calendar.',
+        'DELETE /api/brands/:id/calendars/:calendarId',
+      );
     }
   });
 
@@ -1074,7 +1133,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       );
       res.status(201).json({ items });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to save calendar batch items.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to save calendar batch items.',
+        'POST /api/brands/:id/calendars/:calendarId/items/batch',
+      );
     }
   });
 
@@ -1097,7 +1161,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       );
       res.status(201).json({ item });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to add calendar entry.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to add calendar entry.',
+        'POST /api/brands/:id/calendars/:calendarId/items',
+      );
     }
   });
 
@@ -1133,7 +1202,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ item });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to update calendar entry.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to update calendar entry.',
+        'PATCH /api/brands/:id/calendars/:calendarId/items/:itemId',
+      );
     }
   });
 
@@ -1157,7 +1231,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ deleted: true });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to delete calendar entry.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to delete calendar entry.',
+        'DELETE /api/brands/:id/calendars/:calendarId/items/:itemId',
+      );
     }
   });
 
@@ -1175,7 +1254,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       const assets = await resolveStorage(req).listContentAssets(brandId);
       res.json({ assets });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to load content assets.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to load content assets.',
+        'GET /api/brands/:id/content-assets',
+      );
     }
   });
 
@@ -1205,7 +1289,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       );
       res.status(201).json({ asset });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to create content asset.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to create content asset.',
+        'POST /api/brands/:id/content-assets',
+      );
     }
   });
 
@@ -1224,7 +1313,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ asset });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to load content asset.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to load content asset.',
+        'GET /api/brands/:id/content-assets/:assetId',
+      );
     }
   });
 
@@ -1251,7 +1345,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ asset });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to update content asset.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to update content asset.',
+        'PATCH /api/brands/:id/content-assets/:assetId',
+      );
     }
   });
 
@@ -1278,7 +1377,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.status(201).json({ asset });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to create content asset version.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to create content asset version.',
+        'POST /api/brands/:id/content-assets/:assetId/versions',
+      );
     }
   });
 
@@ -1297,7 +1401,12 @@ export function createApiApp(options?: CreateApiAppOptions) {
       }
       res.json({ deleted: true });
     } catch (err) {
-      handleModuleError(res, err, 'Failed to delete content asset.');
+      handleModuleError(
+        res,
+        err,
+        'Failed to delete content asset.',
+        'DELETE /api/brands/:id/content-assets/:assetId',
+      );
     }
   });
 

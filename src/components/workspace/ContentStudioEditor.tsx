@@ -362,6 +362,7 @@ export function ContentStudioEditor({
   };
 
   const handleSave = async (createVersion = false) => {
+    if (saving || refining) return;
     const saveStartRevision = copyRevisionRef.current;
     pendingCopyResolutionRef.current = {
       kind: 'save',
@@ -385,6 +386,7 @@ export function ContentStudioEditor({
   };
 
   const handleTriggerRefine = async (action: ContentStudioRefinementAction) => {
+    if (refining || saving) return;
     if (
       action === 'adjust_tone' ||
       action === 'adapt_platform' ||
@@ -416,7 +418,7 @@ export function ContentStudioEditor({
   };
 
   const handleRunConfiguredRefine = async () => {
-    if (!expandedRefineAction) return;
+    if (!expandedRefineAction || refining || saving) return;
     const startRevision = copyRevisionRef.current;
     pendingCopyResolutionRef.current = {
       kind: 'refine',
@@ -951,7 +953,7 @@ export function ContentStudioEditor({
               </button>
               <button
                 type="button"
-                disabled={refining}
+                disabled={refining || saving}
                 onClick={() => void handleRunConfiguredRefine()}
                 className="min-h-[38px] rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
               >

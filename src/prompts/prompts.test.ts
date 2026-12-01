@@ -4136,6 +4136,110 @@ test('Content Length Intelligence: Content Studio prompts inject deterministic s
   assert.equal(forwardedMaxOutputTokens, 2800);
 });
 
+test('Content Studio long-form article generate & expand prompts emit per-section word budgets and preserve existing sections during expansion', () => {
+  const { brand, modules: strategyModules } = buildMarketingBudgetFixture('extreme');
+  const verified = buildVerifiedBrandContext({
+    expectedBrandId: brand.id,
+    expectedOwnerUserId: brand.userId,
+    brand,
+    strategyModules,
+  });
+
+  const genDef = resolveExecutablePrompt('content_studio_generate_asset');
+  const refineDef = resolveExecutablePrompt('content_studio_refine_asset');
+
+  const mediumGen = compilePromptTemplate(genDef, verified, {
+    studioGenerationOptions: JSON.stringify({
+      platform: 'Blog / Website',
+      formatCategory: 'long_form_article',
+      formatLabel: 'Long-Form Article / Blog',
+      contentLength: 'medium',
+    }),
+    studioCalendarBrief: JSON.stringify({ mode: 'standalone', platform: 'Blog / Website' }),
+  });
+  assert.ok(mediumGen.combinedPromptText.includes('900–1,200'));
+  assert.ok(mediumGen.combinedPromptText.includes('4–5 distinct articleSections'));
+  assert.ok(mediumGen.combinedPromptText.includes('180–230 words'));
+  assert.equal(mediumGen.maxOutputTokens, 6000);
+
+  const longGen = compilePromptTemplate(genDef, verified, {
+    studioGenerationOptions: JSON.stringify({
+      platform: 'Blog / Website',
+      formatCategory: 'long_form_article',
+      formatLabel: 'Long-Form Article / Blog',
+      contentLength: 'long',
+    }),
+    studioCalendarBrief: JSON.stringify({ mode: 'standalone', platform: 'Blog / Website' }),
+  });
+  assert.ok(longGen.combinedPromptText.includes('1,500–2,000'));
+  assert.ok(longGen.combinedPromptText.includes('5–7 distinct articleSections'));
+  assert.ok(longGen.combinedPromptText.includes('240–300 words'));
+  assert.equal(longGen.maxOutputTokens, 8192);
+
+  // Expansion of an existing 5-section article on extreme brand fixture preserves ALL 5 existing sections and headings
+  const existingSections = Array.from({ length: 5 }, (_, idx) => ({
+    heading: `Preserved Pillar Heading ${idx + 1}`,
+    body: `Existing core argument paragraph for section ${idx + 1}. ` +
+      'Verified diagnostic details explaining positioning clarity and buyer friction. '.repeat(4),
+  }));
+
+  const longExpand = compilePromptTemplate(refineDef, verified, {
+    refinementAction: 'expand',
+    targetPlatform: 'Blog / Website',
+    targetTone: 'Authoritative executive',
+    refinementInstructions: 'Deepen each section to hit 1,500–2,000 total words.',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'Blog / Website',
+      formatCategory: 'long_form_article',
+      formatLabel: 'Long-Form Article / Blog',
+      contentLength: 'long',
+    }),
+    existingDraft: JSON.stringify({
+      title: 'Preserved Long-Form Thesis Title',
+      hook: 'Why most B2B teams stall before demand compounds.',
+      mainCopy: 'An editorial framing intro grounded in verified brand positioning.',
+      cta: 'Schedule a positioning review.',
+      hashtags: ['#B2B', '#Positioning'],
+      articleSections: existingSections,
+    }),
+  });
+
+  assert.ok(longExpand.combinedPromptText.length <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET);
+  assert.ok(longExpand.combinedPromptText.length < ENGINE_MAX_PROMPT_LENGTH);
+  assert.ok(longExpand.combinedPromptText.includes('Refinement Length Mode (EXPAND)'));
+  assert.ok(longExpand.combinedPromptText.includes('1,500–2,000'));
+  assert.ok(longExpand.combinedPromptText.includes('240–300 words per section'));
+  assert.ok(longExpand.combinedPromptText.includes('never flatten sections into mainCopy'));
+  assert.ok(longExpand.combinedPromptText.includes('Preserved Long-Form Thesis Title'));
+  for (let i = 1; i <= 5; i += 1) {
+    assert.ok(
+      longExpand.combinedPromptText.includes(`Preserved Pillar Heading ${i}`),
+      `Existing article section ${i} must be preserved in expand prompt`,
+    );
+  }
+  assert.equal(longExpand.maxOutputTokens, 8192);
+
+  // Medium article expansion prompt targets 900–1,200 words and 4–5 sections
+  const mediumExpand = compilePromptTemplate(refineDef, verified, {
+    refinementAction: 'expand',
+    targetPlatform: 'Blog / Website',
+    studioGenerationOptions: JSON.stringify({
+      platform: 'Blog / Website',
+      formatCategory: 'long_form_article',
+      contentLength: 'medium',
+    }),
+    existingDraft: JSON.stringify({
+      title: 'Medium Editorial Article',
+      mainCopy: 'Intro summary.',
+      articleSections: existingSections.slice(0, 4),
+    }),
+  });
+  assert.ok(mediumExpand.combinedPromptText.includes('900–1,200'));
+  assert.ok(mediumExpand.combinedPromptText.includes('180–230 words per section'));
+  assert.ok(mediumExpand.combinedPromptText.includes('4–5 articleSections'));
+  assert.equal(mediumExpand.maxOutputTokens, 7500);
+});
+
 
 
 

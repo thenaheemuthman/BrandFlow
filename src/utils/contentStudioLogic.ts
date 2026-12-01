@@ -19,6 +19,10 @@ import type {
   CreateContentAssetInput,
 } from '../types/brand.ts';
 import { extractApprovedCalendarContext } from './contentCalendarLogic.ts';
+import {
+  evaluateContentLengthCompliance,
+  type ContentLengthEvaluation,
+} from './contentLengthSpec.ts';
 export {
   buildStudioLengthPromptInstruction,
   buildStudioRefineLengthInstruction,
@@ -728,6 +732,66 @@ export interface NormalizedStudioRefineResult {
   editorialNotes: string[];
 }
 
+export function mergeExpandedStudioAsset(
+  initialAsset: Record<string, unknown>,
+  expandedAsset: Record<string, unknown>,
+  formatCategory?: ContentAssetFormatCategory | string,
+): Record<string, unknown> {
+  const initialSlides = normalizeCarouselSlides(initialAsset.carouselSlides);
+  const expandedSlides = normalizeCarouselSlides(expandedAsset.carouselSlides);
+  const initialVideo = normalizeVideoScript(initialAsset.videoScript);
+  const expandedVideo = normalizeVideoScript(expandedAsset.videoScript);
+  const initialArticle = normalizeArticleSections(initialAsset.articleSections);
+  const expandedArticle = normalizeArticleSections(expandedAsset.articleSections);
+  const initialAltHooks = asStringArray(initialAsset.alternativeHooks, 8);
+  const expandedAltHooks = asStringArray(expandedAsset.alternativeHooks, 8);
+  const initialHashtags = normalizeHashtags(initialAsset.hashtags);
+  const expandedHashtags = normalizeHashtags(expandedAsset.hashtags);
+
+  const mergedVideo = expandedVideo
+    ? {
+        hook: expandedVideo.hook || initialVideo?.hook || '',
+        scenes:
+          expandedVideo.scenes.length > 0
+            ? expandedVideo.scenes
+            : initialVideo?.scenes ?? [],
+        cta: expandedVideo.cta || initialVideo?.cta || '',
+      }
+    : initialVideo;
+
+  const mergedArticle =
+    expandedArticle.length > 0
+      ? expandedArticle
+      : initialArticle;
+
+  const mergedMainCopy =
+    asString(expandedAsset.mainCopy) || asString(initialAsset.mainCopy);
+
+  // Guard against long_form_article expansions collapsing sections into empty array
+  const safeArticleSections =
+    formatCategory === 'long_form_article' && mergedArticle.length === 0
+      ? initialArticle
+      : mergedArticle;
+
+  return {
+    ...initialAsset,
+    ...expandedAsset,
+    title: asString(expandedAsset.title) || asString(initialAsset.title),
+    hook: asString(expandedAsset.hook) || asString(initialAsset.hook),
+    alternativeHooks: expandedAltHooks.length > 0 ? expandedAltHooks : initialAltHooks,
+    mainCopy: mergedMainCopy,
+    cta: asString(expandedAsset.cta) || asString(initialAsset.cta),
+    hashtags: expandedHashtags.length > 0 ? expandedHashtags : initialHashtags,
+    visualDirection:
+      asString(expandedAsset.visualDirection) || asString(initialAsset.visualDirection),
+    carouselSlides: expandedSlides.length > 0 ? expandedSlides : initialSlides,
+    videoScript: mergedVideo,
+    articleSections: safeArticleSections,
+    adaptationNotes:
+      asString(expandedAsset.adaptationNotes) || asString(initialAsset.adaptationNotes),
+  };
+}
+
 export function applyStudioRefineOutput(
   existingTitle: string,
   existingBody: ContentAssetBody,
@@ -744,6 +808,17 @@ export function applyStudioRefineOutput(
   const incomingArticle = normalizeArticleSections(rawAsset.articleSections);
   const incomingHashtags = normalizeHashtags(rawAsset.hashtags);
 
+  const mergedVideo = incomingVideo
+    ? {
+        hook: incomingVideo.hook || existingBody.videoScript?.hook || '',
+        scenes:
+          incomingVideo.scenes.length > 0
+            ? incomingVideo.scenes
+            : existingBody.videoScript?.scenes ?? [],
+        cta: incomingVideo.cta || existingBody.videoScript?.cta || '',
+      }
+    : existingBody.videoScript;
+
   const mergedBody: ContentAssetBody = {
     hook: asString(rawAsset.hook) || existingBody.hook,
     alternativeHooks:
@@ -757,7 +832,7 @@ export function applyStudioRefineOutput(
     hashtags: incomingHashtags.length > 0 ? incomingHashtags : existingBody.hashtags,
     visualDirection: asString(rawAsset.visualDirection) || existingBody.visualDirection,
     carouselSlides: incomingSlides.length > 0 ? incomingSlides : existingBody.carouselSlides,
-    videoScript: incomingVideo ?? existingBody.videoScript,
+    videoScript: mergedVideo,
     articleSections: incomingArticle.length > 0 ? incomingArticle : existingBody.articleSections,
     adaptationNotes: asString(rawAsset.adaptationNotes) || existingBody.adaptationNotes,
     suppliedFactsUsed:
@@ -1271,3 +1346,51 @@ export function resetStudioEditorRefinementState(params: {
   };
 }
 
+export function canStartStudioAssetOperation(state: {
+  hasAsset: boolean;
+  inFlight: boolean;
+  saving: boolean;
+  refining: boolean;
+  deleting?: boolean;
+}): boolean {
+  return (
+    state.hasAsset &&
+    !state.inFlight &&
+    !state.saving &&
+    !state.refining &&
+    state.deleting !== true
+  );
+}
+
+export function resolvePostRefinementLengthValidation(
+  asset: Pick<ContentAsset, 'body' | 'formatCategory' | 'contentLength' | 'platform' | 'generationOptions'>,
+  action: ContentStudioRefinementAction,
+): ContentLengthEvaluation | undefined {
+  if (action !== 'expand') {
+    return undefined;
+  }
+  const evaluated = evaluateContentLengthCompliance(asset.body, {
+    formatCategory: asset.formatCategory,
+    contentLength: asset.generationOptions?.contentLength ?? asset.contentLength,
+    platform: asset.platform,
+  });
+  if (evaluated.status !== 'substantially_short') {
+    return undefined;
+  }
+  return {
+    ...evaluated,
+    expansionAttempted: true,
+    expansionApplied: true,
+  };
+}
+
+export function formatPreservedRefinementSaveError(err: unknown): string {
+  const rawMessage =
+    err instanceof Error && err.message.trim()
+      ? err.message.trim()
+      : 'Failed to create content asset version.';
+  if (/preserved/i.test(rawMessage)) {
+    return rawMessage;
+  }
+  return `${rawMessage} Your original draft remains preserved.`;
+}

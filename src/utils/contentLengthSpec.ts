@@ -203,8 +203,8 @@ const FORMAT_LENGTH_RULES: Record<
       softMaxWords: 820,
       minSections: 3,
       maxSections: 4,
-      depthExpectation: 'Focused executive brief: tight intro, 3–4 substantive articleSections, and clear takeaway.',
-      structuralRule: 'Write 500–700 total article words across mainCopy introduction and 3–4 articleSections.',
+      depthExpectation: 'Focused executive brief: ~70–100 word mainCopy intro plus 3–4 substantive articleSections (~130–170 words each, 1–2 developed paragraphs per section) and clear CTA.',
+      structuralRule: 'Write 500–700 total article words across a ~70–100 word mainCopy introduction and 3–4 developed articleSections (~130–170 words per section).',
       maxOutputTokens: 3800,
     },
     medium: {
@@ -214,9 +214,9 @@ const FORMAT_LENGTH_RULES: Record<
       softMaxWords: 1400,
       minSections: 4,
       maxSections: 5,
-      depthExpectation: 'Complete editorial article: framing intro, 4–5 well-developed articleSections with practical sub-points, and closing CTA.',
-      structuralRule: 'Write 900–1,200 total article words across mainCopy introduction and 4–5 articleSections.',
-      maxOutputTokens: 5400,
+      depthExpectation: 'Complete multi-section editorial article: ~100–150 word mainCopy framing intro plus 4–5 well-developed articleSections (~180–230 words each across 2–3 substantive paragraphs with practical sub-points, context, and concrete steps) and closing CTA.',
+      structuralRule: 'Write 900–1,200 total article words across a ~100–150 word mainCopy introduction and 4–5 multi-paragraph articleSections (~180–230 words per section).',
+      maxOutputTokens: 6000,
     },
     long: {
       minWords: 1500,
@@ -225,9 +225,9 @@ const FORMAT_LENGTH_RULES: Record<
       softMaxWords: 2350,
       minSections: 5,
       maxSections: 7,
-      depthExpectation: 'Authoritative deep-dive guide: strong thesis intro, 5–7 detailed articleSections covering mechanics, trade-offs, scenarios, and implementation steps.',
-      structuralRule: 'Write 1,500–2,000 total article words across mainCopy introduction and 5–7 thorough articleSections (200–320 words per section).',
-      maxOutputTokens: 7600,
+      depthExpectation: 'Authoritative deep-dive guide: ~140–200 word mainCopy thesis intro plus 5–7 thorough articleSections (~240–300 words each across 2–4 well-developed paragraphs covering mechanics, buyer objections/trade-offs, practical scenarios, and implementation steps) and closing CTA.',
+      structuralRule: 'Write 1,500–2,000 total article words across a ~140–200 word mainCopy introduction and 5–7 multi-paragraph articleSections (~240–300 words per section).',
+      maxOutputTokens: 8192,
     },
   },
   carousel: {
@@ -578,6 +578,23 @@ export function buildStudioLengthPromptInstruction(input: {
     `Structural Target: ${spec.structuralRule}`,
     `Depth Expectation: ${spec.depthExpectation}`,
   ];
+  if (spec.formatCategory === 'long_form_article') {
+    const perSectionRange =
+      spec.contentLength === 'short'
+        ? '130–170'
+        : spec.contentLength === 'long'
+          ? '240–300'
+          : '180–230';
+    const sectionParagraphs =
+      spec.contentLength === 'short'
+        ? '1–2'
+        : spec.contentLength === 'long'
+          ? '2–4'
+          : '2–3';
+    lines.push(
+      `Long-Form Allocation: Populate ${spec.minSections ?? 4}–${spec.maxSections ?? 5} distinct articleSections items (never collapse them into mainCopy) with ~${perSectionRange} words and ${sectionParagraphs} substantive paragraphs per section body so total article words comfortably reach ${spec.minWords}–${spec.maxWords}.`,
+    );
+  }
   if (spec.platformConstraintNote) {
     lines.push(`Platform Note: ${spec.platformConstraintNote}`);
   }
@@ -597,7 +614,22 @@ export function buildStudioRefineLengthInstruction(input: {
   const action = input.refinementAction;
 
   if (action === 'expand') {
-    return `Refinement Length Mode (EXPAND): Substantially deepen and expand the existing draft (~40–60% deeper, reaching at least ${spec.targetRangeHint} when applicable) with concrete tactical steps, nuanced examples, or structured sections grounded strictly in verified brand context. Never pad with repetition or invent unverified facts.`;
+    if (spec.formatCategory === 'long_form_article') {
+      const perSectionRange =
+        spec.contentLength === 'short'
+          ? '130–170'
+          : spec.contentLength === 'long'
+            ? '240–300'
+            : '180–230';
+      const sectionParagraphs =
+        spec.contentLength === 'short'
+          ? '1–2'
+          : spec.contentLength === 'long'
+            ? '2–4'
+            : '2–3';
+      return `Refinement Length Mode (EXPAND): Expand this long-form article to reach ${spec.targetRangeHint} (${spec.minWords}–${spec.maxWords} total words across ${spec.minSections ?? 4}–${spec.maxSections ?? 5} articleSections). Preserve the existing title, thesis, and strong existing sections; deepen every articleSections item into ${sectionParagraphs} well-developed paragraphs (~${perSectionRange} words per section) using concrete reasoning, verified buyer objections/trade-offs, and practical steps, and add distinct new articleSections up to ${spec.maxSections ?? 5} sections if currently below target. Keep structured articleSections populated—never flatten sections into mainCopy, never pad with fluff/repetition, and never invent unverified facts.`;
+    }
+    return `Refinement Length Mode (EXPAND): Substantially deepen and expand the existing draft (~40–60% deeper, reaching at least ${spec.targetRangeHint} when applicable) with concrete tactical steps, nuanced examples, or structured sections/slides/scenes grounded strictly in verified brand context. Never pad with repetition or invent unverified facts.`;
   }
   if (action === 'shorten') {
     return 'Refinement Length Mode (SHORTEN): Condense the existing draft tightly (~30–50% shorter) while keeping the core opening hook, verified proof points, and CTA intact.';

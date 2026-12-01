@@ -435,81 +435,157 @@ function compactStudioOptionsVariable(
 
 /**
  * For `content_studio_refine_asset`, keeps the existing draft readable and JSON-valid
- * across tiers while preserving key copy, slides, video scenes, or article sections.
+ * while preserving key copy, slides, video scenes, or full article sections whenever budget allows.
  */
 function compactExistingDraftVariable(
   raw: string | undefined,
   tier: CompactionTier,
+  maxDraftChars?: number,
 ): string {
   if (!raw || raw === 'Not provided') return '{}';
-  const maxCopy = tier === 'ultra' ? 950 : tier === 'minimal' ? 1500 : tier === 'lean' ? 2200 : 3200;
+  const defaultCopyMax = tier === 'ultra' ? 950 : tier === 'minimal' ? 1600 : tier === 'lean' ? 2400 : 3600;
   try {
     const parsed: unknown = JSON.parse(raw);
     if (isRecord(parsed)) {
-      const cleaned: Record<string, unknown> = {};
-      const title = asTrimmedString(parsed.title);
-      if (title) cleaned.title = trimSentenceBounded(title, 120);
-      const hook = asTrimmedString(parsed.hook);
-      if (hook) cleaned.hook = trimSentenceBounded(hook, 220);
-      const mainCopy = asTrimmedString(parsed.mainCopy);
-      if (mainCopy) cleaned.mainCopy = trimSentenceBounded(mainCopy, maxCopy);
-      const cta = asTrimmedString(parsed.cta);
-      if (cta) cleaned.cta = trimSentenceBounded(cta, 180);
-      if (Array.isArray(parsed.hashtags)) {
-        const tags = trimStringArray(parsed.hashtags, 8, 35);
-        if (tags) cleaned.hashtags = tags;
-      }
-      if (Array.isArray(parsed.carouselSlides) && parsed.carouselSlides.length > 0) {
-        const slideLimit = tier === 'ultra' ? 6 : 10;
-        const slideBodyMax = tier === 'ultra' ? 110 : tier === 'minimal' ? 170 : 260;
-        cleaned.carouselSlides = parsed.carouselSlides
-          .filter(isRecord)
-          .slice(0, slideLimit)
-          .map((s, idx) => ({
-            slideNumber: typeof s.slideNumber === 'number' ? s.slideNumber : idx + 1,
-            headline: trimSentenceBounded(asTrimmedString(s.headline), 85),
-            body: trimSentenceBounded(asTrimmedString(s.body), slideBodyMax),
-            ...(tier !== 'ultra'
-              ? { visualCue: trimSentenceBounded(asTrimmedString(s.visualCue), 80) }
-              : {}),
+      const hasBudgetCap = typeof maxDraftChars === 'number' && maxDraftChars > 0;
+      const budget = hasBudgetCap ? maxDraftChars : undefined;
+
+      // Determine generous initial caps, tightening proportionally only when a tight draft budget requires it.
+      const scaleFactor = budget ? Math.min(1, Math.max(0.22, budget / 5500)) : 1;
+      const maxCopy = hasBudgetCap
+        ? Math.max(450, Math.round(2800 * scaleFactor))
+        : defaultCopyMax;
+
+      const buildCleaned = (
+        copyCap: number,
+        secLimit: number,
+        secBodyCap: number,
+        slideLimit: number,
+        slideBodyCap: number,
+        sceneLimit: number,
+        dialogueCap: number,
+      ): string => {
+        const cleaned: Record<string, unknown> = {};
+        const title = asTrimmedString(parsed.title);
+        if (title) cleaned.title = trimSentenceBounded(title, 120);
+        const hook = asTrimmedString(parsed.hook);
+        if (hook) cleaned.hook = trimSentenceBounded(hook, 220);
+        const mainCopy = asTrimmedString(parsed.mainCopy);
+        if (mainCopy) cleaned.mainCopy = trimSentenceBounded(mainCopy, copyCap);
+        const cta = asTrimmedString(parsed.cta);
+        if (cta) cleaned.cta = trimSentenceBounded(cta, 180);
+        if (Array.isArray(parsed.hashtags)) {
+          const tags = trimStringArray(parsed.hashtags, 8, 35);
+          if (tags) cleaned.hashtags = tags;
+        }
+        if (Array.isArray(parsed.carouselSlides) && parsed.carouselSlides.length > 0) {
+          cleaned.carouselSlides = parsed.carouselSlides
+            .filter(isRecord)
+            .slice(0, slideLimit)
+            .map((s, idx) => ({
+              slideNumber: typeof s.slideNumber === 'number' ? s.slideNumber : idx + 1,
+              headline: trimSentenceBounded(asTrimmedString(s.headline), 85),
+              body: trimSentenceBounded(asTrimmedString(s.body), slideBodyCap),
+              ...(tier !== 'ultra'
+                ? { visualCue: trimSentenceBounded(asTrimmedString(s.visualCue), 80) }
+                : {}),
+            }));
+        }
+        if (isRecord(parsed.videoScript)) {
+          const vs = parsed.videoScript;
+          const scenes = Array.isArray(vs.scenes)
+            ? vs.scenes
+                .filter(isRecord)
+                .slice(0, sceneLimit)
+                .map((sc, idx) => ({
+                  sceneNumber: typeof sc.sceneNumber === 'number' ? sc.sceneNumber : idx + 1,
+                  visual: trimSentenceBounded(asTrimmedString(sc.visual), tier === 'ultra' ? 85 : 140),
+                  dialogue: trimSentenceBounded(asTrimmedString(sc.dialogue), dialogueCap),
+                  durationHint: trimSentenceBounded(asTrimmedString(sc.durationHint), 25),
+                }))
+            : [];
+          cleaned.videoScript = {
+            hook: trimSentenceBounded(asTrimmedString(vs.hook), 180),
+            scenes,
+            cta: trimSentenceBounded(asTrimmedString(vs.cta), 140),
+          };
+        }
+        if (Array.isArray(parsed.articleSections) && parsed.articleSections.length > 0) {
+          const sections = parsed.articleSections.filter(isRecord).slice(0, secLimit);
+          cleaned.articleSections = sections.map((sec) => ({
+            heading: trimSentenceBounded(asTrimmedString(sec.heading), 95),
+            body: trimSentenceBounded(asTrimmedString(sec.body), secBodyCap),
           }));
+        }
+        return JSON.stringify(cleaned);
+      };
+
+      const sectionCount = Array.isArray(parsed.articleSections)
+        ? Math.min(10, parsed.articleSections.filter(isRecord).length)
+        : 0;
+      const perSectionInitialCap = budget && sectionCount > 0
+        ? Math.max(260, Math.floor((budget - Math.min(maxCopy, 1200) - 450) / sectionCount))
+        : tier === 'ultra'
+          ? 360
+          : tier === 'minimal'
+            ? 700
+            : tier === 'lean'
+              ? 1400
+              : 2000;
+
+      let serialized = buildCleaned(
+        maxCopy,
+        sectionCount > 0 ? Math.min(10, sectionCount) : 8,
+        perSectionInitialCap,
+        tier === 'ultra' ? 8 : 10,
+        tier === 'ultra' ? 140 : tier === 'minimal' ? 220 : 320,
+        tier === 'ultra' ? 6 : 8,
+        tier === 'ultra' ? 160 : 260,
+      );
+
+      if (budget && serialized.length > budget) {
+        // Proportionally tighten fields while retaining as many sections as possible
+        const ratio = Math.max(0.18, (budget - 220) / Math.max(serialized.length, 1));
+        const tightCopy = Math.max(280, Math.floor(maxCopy * ratio));
+        const tightSecLimit = sectionCount > 0
+          ? Math.max(3, Math.min(sectionCount, Math.floor((budget - 300) / 220)))
+          : 7;
+        const tightSecBody = Math.max(140, Math.floor(perSectionInitialCap * ratio));
+        serialized = buildCleaned(
+          tightCopy,
+          tightSecLimit,
+          tightSecBody,
+          Math.max(4, Math.floor(8 * ratio)),
+          Math.max(90, Math.floor(220 * ratio)),
+          Math.max(3, Math.floor(6 * ratio)),
+          Math.max(90, Math.floor(200 * ratio)),
+        );
       }
-      if (isRecord(parsed.videoScript)) {
-        const vs = parsed.videoScript;
-        const scenes = Array.isArray(vs.scenes)
-          ? vs.scenes
-              .filter(isRecord)
-              .slice(0, tier === 'ultra' ? 5 : 8)
-              .map((sc, idx) => ({
-                sceneNumber: typeof sc.sceneNumber === 'number' ? sc.sceneNumber : idx + 1,
-                visual: trimSentenceBounded(asTrimmedString(sc.visual), tier === 'ultra' ? 85 : 140),
-                dialogue: trimSentenceBounded(asTrimmedString(sc.dialogue), tier === 'ultra' ? 130 : 220),
-                durationHint: trimSentenceBounded(asTrimmedString(sc.durationHint), 25),
-              }))
-          : [];
-        cleaned.videoScript = {
-          hook: trimSentenceBounded(asTrimmedString(vs.hook), 180),
-          scenes,
-          cta: trimSentenceBounded(asTrimmedString(vs.cta), 140),
-        };
+
+      if (budget && serialized.length > budget) {
+        // Hard final pass guaranteeing valid JSON strictly inside maxDraftChars
+        const minimalSecLimit = sectionCount > 0 ? Math.min(sectionCount, 5) : 4;
+        const hardSecBody = Math.max(
+          80,
+          Math.floor((budget - 420) / Math.max(minimalSecLimit, 1)) - 60,
+        );
+        serialized = buildCleaned(
+          Math.min(450, Math.max(180, Math.floor(budget * 0.22))),
+          minimalSecLimit,
+          hardSecBody,
+          5,
+          95,
+          4,
+          100,
+        );
       }
-      if (Array.isArray(parsed.articleSections) && parsed.articleSections.length > 0) {
-        const secLimit = tier === 'ultra' ? 4 : 7;
-        const secBodyMax = tier === 'ultra' ? 180 : tier === 'minimal' ? 280 : 480;
-        cleaned.articleSections = parsed.articleSections
-          .filter(isRecord)
-          .slice(0, secLimit)
-          .map((sec) => ({
-            heading: trimSentenceBounded(asTrimmedString(sec.heading), 90),
-            body: trimSentenceBounded(asTrimmedString(sec.body), secBodyMax),
-          }));
-      }
-      return JSON.stringify(cleaned);
+
+      return serialized;
     }
   } catch {
     // Plain text fallback
   }
-  return trimSentenceBounded(raw, maxCopy);
+  return trimSentenceBounded(raw, maxDraftChars ? Math.max(300, maxDraftChars) : defaultCopyMax);
 }
 
 /**
@@ -533,20 +609,30 @@ export function optimizeContentStudioPromptVariables(
   }
 
   let preferredAudienceHint = '';
+  let formatCategory = '';
   try {
     const parsedOptions = JSON.parse(resolvedVariables.studioGenerationOptions || '{}');
-    if (isRecord(parsedOptions) && typeof parsedOptions.targetAudience === 'string') {
-      preferredAudienceHint = parsedOptions.targetAudience;
+    if (isRecord(parsedOptions)) {
+      if (typeof parsedOptions.targetAudience === 'string') {
+        preferredAudienceHint = parsedOptions.targetAudience;
+      }
+      if (typeof parsedOptions.formatCategory === 'string') {
+        formatCategory = parsedOptions.formatCategory;
+      }
     }
   } catch {
     // ignore
   }
 
-  const tiers: readonly CompactionTier[] = ['full', 'lean', 'minimal', 'ultra'];
-  let candidate = { ...resolvedVariables };
+  const isRefinePrompt = definition.promptId === 'content_studio_refine_asset';
+  const isExpandAction = isRefinePrompt && resolvedVariables.refinementAction === 'expand';
+  const prioritizeFullDraft = isExpandAction || (isRefinePrompt && formatCategory === 'long_form_article');
 
-  for (const tier of tiers) {
-    candidate = { ...resolvedVariables };
+  const buildCandidateForTier = (
+    tier: CompactionTier,
+    draftBudgetOverride?: number,
+  ): Record<string, string> => {
+    const candidate: Record<string, string> = { ...resolvedVariables };
 
     // Priority 1: Brand Foundation & Brand Messaging
     candidate.studioBrandContext = JSON.stringify(
@@ -572,7 +658,8 @@ export function optimizeContentStudioPromptVariables(
     if (
       tier === 'ultra' &&
       typeof candidate.studioLengthSpec === 'string' &&
-      candidate.studioLengthSpec.length > 480
+      candidate.studioLengthSpec.length > 480 &&
+      !prioritizeFullDraft
     ) {
       candidate.studioLengthSpec = trimSentenceBounded(candidate.studioLengthSpec, 480);
     }
@@ -581,26 +668,6 @@ export function optimizeContentStudioPromptVariables(
     candidate.studioStrategyContext = JSON.stringify(
       compactStudioStrategySummary(verifiedContext, tier),
     );
-
-    // Refinement-specific variables
-    if (definition.promptId === 'content_studio_refine_asset') {
-      candidate.existingDraft = compactExistingDraftVariable(
-        resolvedVariables.existingDraft,
-        tier,
-      );
-      if (candidate.refinementInstructions && candidate.refinementInstructions !== 'Not provided') {
-        candidate.refinementInstructions = trimSentenceBounded(
-          candidate.refinementInstructions,
-          tier === 'ultra' ? 220 : tier === 'minimal' ? 350 : 550,
-        );
-      }
-      if (candidate.selectedSectionText && candidate.selectedSectionText !== 'Not provided') {
-        candidate.selectedSectionText = trimSentenceBounded(
-          candidate.selectedSectionText,
-          tier === 'ultra' ? 300 : tier === 'minimal' ? 500 : 850,
-        );
-      }
-    }
 
     // Compact profile strings
     const maxProfile = tier === 'ultra' ? 85 : tier === 'minimal' ? 120 : tier === 'lean' ? 160 : 210;
@@ -611,14 +678,104 @@ export function optimizeContentStudioPromptVariables(
       candidate.targetMarket = trimSentenceBounded(candidate.targetMarket, maxProfile);
     }
 
-    const compiledLen = measureCompiledPromptLength(
-      definition,
-      compiledSystemInstructions,
-      candidate,
-    );
-    if (compiledLen <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET) {
-      return candidate;
+    // Refinement-specific variables
+    if (isRefinePrompt) {
+      if (candidate.refinementInstructions && candidate.refinementInstructions !== 'Not provided') {
+        candidate.refinementInstructions = trimSentenceBounded(
+          candidate.refinementInstructions,
+          tier === 'ultra' && !prioritizeFullDraft
+            ? 240
+            : tier === 'minimal' && !prioritizeFullDraft
+              ? 400
+              : 650,
+        );
+      }
+      if (candidate.selectedSectionText && candidate.selectedSectionText !== 'Not provided') {
+        candidate.selectedSectionText = trimSentenceBounded(
+          candidate.selectedSectionText,
+          tier === 'ultra' ? 300 : tier === 'minimal' ? 500 : 850,
+        );
+      }
+
+      if (draftBudgetOverride !== undefined) {
+        candidate.existingDraft = compactExistingDraftVariable(
+          resolvedVariables.existingDraft,
+          tier,
+          draftBudgetOverride,
+        );
+      } else if (prioritizeFullDraft) {
+        // Measure remaining prompt budget for existingDraft so long-form sections stay intact whenever possible
+        const probeCandidate = { ...candidate, existingDraft: '{}' };
+        const nonDraftLen = measureCompiledPromptLength(
+          definition,
+          compiledSystemInstructions,
+          probeCandidate,
+        );
+        const remainingForDraft = Math.max(1200, CONTENT_STUDIO_PROMPT_TARGET_BUDGET - nonDraftLen - 20);
+        candidate.existingDraft = compactExistingDraftVariable(
+          resolvedVariables.existingDraft,
+          tier,
+          remainingForDraft,
+        );
+      } else {
+        candidate.existingDraft = compactExistingDraftVariable(
+          resolvedVariables.existingDraft,
+          tier,
+        );
+      }
     }
+
+    return candidate;
+  };
+
+  const tiers: readonly CompactionTier[] = ['full', 'lean', 'minimal', 'ultra'];
+  let candidate = { ...resolvedVariables };
+
+  if (prioritizeFullDraft) {
+    // First pass: find the richest context tier that lets the unchopped existing draft fit <= 9,500
+    for (const tier of tiers) {
+      candidate = buildCandidateForTier(tier, 100_000);
+      const compiledLen = measureCompiledPromptLength(
+        definition,
+        compiledSystemInstructions,
+        candidate,
+      );
+      if (compiledLen <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET) {
+        return candidate;
+      }
+    }
+    // Second pass: compact context to minimal/ultra and let existingDraft use the full remaining budget
+    for (const tier of ['lean', 'minimal', 'ultra'] as const) {
+      candidate = buildCandidateForTier(tier);
+      const compiledLen = measureCompiledPromptLength(
+        definition,
+        compiledSystemInstructions,
+        candidate,
+      );
+      if (compiledLen <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET) {
+        return candidate;
+      }
+    }
+  } else {
+    for (const tier of tiers) {
+      candidate = buildCandidateForTier(tier);
+      const compiledLen = measureCompiledPromptLength(
+        definition,
+        compiledSystemInstructions,
+        candidate,
+      );
+      if (compiledLen <= CONTENT_STUDIO_PROMPT_TARGET_BUDGET) {
+        return candidate;
+      }
+    }
+  }
+
+  // Guaranteed final budget clamp if a very large draft + long brand inputs still exceeded target
+  if (isRefinePrompt) {
+    const probe = buildCandidateForTier('ultra', 1);
+    const baseLen = measureCompiledPromptLength(definition, compiledSystemInstructions, probe);
+    const hardDraftBudget = Math.max(500, CONTENT_STUDIO_PROMPT_TARGET_BUDGET - baseLen - 20);
+    candidate = buildCandidateForTier('ultra', hardDraftBudget);
   }
 
   return candidate;

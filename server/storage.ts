@@ -179,8 +179,24 @@ function sanitizePgValidationMessage(message: string | undefined, fallback: stri
 
 const PG_VALIDATION_CODES = new Set(['23514', '22023', '22007', '22P02', 'P0001', '23505']);
 
+export class SupabasePersistenceError extends Error {
+  readonly status?: number;
+  readonly pgCode?: string;
+
+  constructor(message: string, options?: { status?: number; pgCode?: string }) {
+    super(message);
+    this.name = 'SupabasePersistenceError';
+    this.status = options?.status;
+    this.pgCode = options?.pgCode;
+  }
+}
+
 function mapSupabaseCalendarError(err: unknown, fallback: string): never {
-  if (err instanceof BrandAccessError || err instanceof CalendarValidationError) {
+  if (
+    err instanceof BrandAccessError ||
+    err instanceof CalendarValidationError ||
+    err instanceof SupabasePersistenceError
+  ) {
     throw err;
   }
   if (err instanceof SupabaseHttpError) {
@@ -190,13 +206,20 @@ function mapSupabaseCalendarError(err: unknown, fallback: string): never {
     if ((err.pgCode && PG_VALIDATION_CODES.has(err.pgCode)) || err.status === 400) {
       throw new CalendarValidationError(sanitizePgValidationMessage(err.pgMessage, fallback));
     }
-    throw new Error(fallback);
+    throw new SupabasePersistenceError(fallback, {
+      status: err.status,
+      pgCode: err.pgCode,
+    });
   }
-  throw new Error(fallback);
+  throw new SupabasePersistenceError(fallback);
 }
 
 function mapSupabaseAssetError(err: unknown, fallback: string): never {
-  if (err instanceof BrandAccessError || err instanceof ContentAssetValidationError) {
+  if (
+    err instanceof BrandAccessError ||
+    err instanceof ContentAssetValidationError ||
+    err instanceof SupabasePersistenceError
+  ) {
     throw err;
   }
   if (err instanceof SupabaseHttpError) {
@@ -206,9 +229,12 @@ function mapSupabaseAssetError(err: unknown, fallback: string): never {
     if ((err.pgCode && PG_VALIDATION_CODES.has(err.pgCode)) || err.status === 400) {
       throw new ContentAssetValidationError(sanitizePgValidationMessage(err.pgMessage, fallback));
     }
-    throw new Error(fallback);
+    throw new SupabasePersistenceError(fallback, {
+      status: err.status,
+      pgCode: err.pgCode,
+    });
   }
-  throw new Error(fallback);
+  throw new SupabasePersistenceError(fallback);
 }
 
 export const CONTENT_ASSET_STATUSES: readonly ContentAssetStatus[] = [
@@ -261,6 +287,45 @@ export function isValidContentLengthPreference(
   value: string,
 ): value is ContentLengthPreference {
   return CONTENT_LENGTH_PREFERENCES.includes(value as ContentLengthPreference);
+}
+
+function parseOptionalAssetString(
+  value: unknown,
+  fieldName: string,
+  options: { allowNull: true; treatNullAsOmitted?: boolean },
+): string | null | undefined;
+function parseOptionalAssetString(
+  value: unknown,
+  fieldName: string,
+  options?: { treatNullAsOmitted?: boolean; allowNull?: false },
+): string | undefined;
+function parseOptionalAssetString(
+  value: unknown,
+  fieldName: string,
+  options?: { treatNullAsOmitted?: boolean; allowNull?: boolean },
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) {
+    if (options?.allowNull) return null;
+    if (options?.treatNullAsOmitted) return undefined;
+    throw new ContentAssetValidationError(`${fieldName} must be a string.`);
+  }
+  if (typeof value !== 'string') {
+    throw new ContentAssetValidationError(`${fieldName} must be a string.`);
+  }
+  return value.trim();
+}
+
+function parseOptionalAssetTimestamp(
+  value: unknown,
+  fieldName: string,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
+    throw new ContentAssetValidationError(`${fieldName} must be a valid ISO timestamp string or null.`);
+  }
+  return value.trim();
 }
 
 function sanitizeAssetBody(raw: unknown): ContentAssetBody {
@@ -1889,6 +1954,42 @@ export class LocalJsonStorageRepository implements StorageRepository {
       throw new ContentAssetValidationError('scheduledDate must be a valid YYYY-MM-DD date.');
     }
     const sanitizedBody = patch.body !== undefined ? sanitizeAssetBody(patch.body) : undefined;
+    const patchTitle = parseOptionalAssetString(patch.title, 'title', { treatNullAsOmitted: true });
+    const patchPlatform = parseOptionalAssetString(patch.platform, 'platform', {
+      treatNullAsOmitted: true,
+    });
+    const patchFormatLabel = parseOptionalAssetString(patch.formatLabel, 'formatLabel', {
+      treatNullAsOmitted: true,
+    });
+    const patchContentPillar = parseOptionalAssetString(patch.contentPillar, 'contentPillar', {
+      treatNullAsOmitted: true,
+    });
+    const patchContentTheme = parseOptionalAssetString(patch.contentTheme, 'contentTheme', {
+      treatNullAsOmitted: true,
+    });
+    const patchTargetAudience = parseOptionalAssetString(patch.targetAudience, 'targetAudience', {
+      treatNullAsOmitted: true,
+    });
+    const patchContentObjective = parseOptionalAssetString(
+      patch.contentObjective,
+      'contentObjective',
+      { treatNullAsOmitted: true },
+    );
+    const patchToneOfVoice = parseOptionalAssetString(patch.toneOfVoice, 'toneOfVoice', {
+      treatNullAsOmitted: true,
+    });
+    const patchChangeSummary = parseOptionalAssetString(patch.changeSummary, 'changeSummary', {
+      treatNullAsOmitted: true,
+    });
+    const patchActionType = parseOptionalAssetString(patch.actionType, 'actionType', {
+      treatNullAsOmitted: true,
+    });
+    const patchPromptId = parseOptionalAssetString(patch.promptId, 'promptId', { allowNull: true });
+    const patchPromptVersion = parseOptionalAssetString(patch.promptVersion, 'promptVersion', {
+      allowNull: true,
+    });
+    const patchModel = parseOptionalAssetString(patch.model, 'model', { allowNull: true });
+    const patchGeneratedAt = parseOptionalAssetTimestamp(patch.generatedAt, 'generatedAt');
 
     return this.runSerialized(async () => {
       const db = await this.readDb();
@@ -1907,8 +2008,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
         sanitizedBody !== undefined && (patch.createVersion === true || isProtectedStatus);
 
       let nextVersionNumber = existing.currentVersionNumber;
-      const nextTitle =
-        patch.title !== undefined ? patch.title.trim() || existing.title : existing.title;
+      const nextTitle = patchTitle || existing.title;
       const nextBody = sanitizedBody ?? existing.body;
       const nextSource: ContentAssetSource =
         patch.source ??
@@ -1930,18 +2030,17 @@ export class LocalJsonStorageRepository implements StorageRepository {
           versionNumber: nextVersionNumber,
           title: nextTitle,
           body: nextBody,
-          changeSummary: String(
-            patch.changeSummary ??
-              (isProtectedStatus
-                ? 'Edited previously approved asset (preserved approved snapshot)'
-                : 'Saved new draft version'),
-          ).trim(),
-          actionType: String(patch.actionType ?? 'manual_edit').trim(),
+          changeSummary:
+            patchChangeSummary ||
+            (isProtectedStatus
+              ? 'Edited previously approved asset (preserved approved snapshot)'
+              : 'Saved new draft version'),
+          actionType: patchActionType || 'manual_edit',
           source: nextSource,
-          promptId: patch.promptId !== undefined ? patch.promptId : existing.promptId,
+          promptId: patchPromptId !== undefined ? patchPromptId : existing.promptId,
           promptVersion:
-            patch.promptVersion !== undefined ? patch.promptVersion : existing.promptVersion,
-          model: patch.model !== undefined ? patch.model : existing.model,
+            patchPromptVersion !== undefined ? patchPromptVersion : existing.promptVersion,
+          model: patchModel !== undefined ? patchModel : existing.model,
           createdAt: now,
         };
         db.contentAssetVersions.unshift(version);
@@ -1954,27 +2053,17 @@ export class LocalJsonStorageRepository implements StorageRepository {
       const updated: ContentAsset = {
         ...existing,
         title: nextTitle,
-        platform:
-          patch.platform !== undefined
-            ? patch.platform.trim() || existing.platform
-            : existing.platform,
+        platform: patchPlatform || existing.platform,
         formatCategory: patch.formatCategory ?? existing.formatCategory,
-        formatLabel:
-          patch.formatLabel !== undefined ? patch.formatLabel.trim() : existing.formatLabel,
+        formatLabel: patchFormatLabel !== undefined ? patchFormatLabel : existing.formatLabel,
         contentPillar:
-          patch.contentPillar !== undefined ? patch.contentPillar.trim() : existing.contentPillar,
-        contentTheme:
-          patch.contentTheme !== undefined ? patch.contentTheme.trim() : existing.contentTheme,
+          patchContentPillar !== undefined ? patchContentPillar : existing.contentPillar,
+        contentTheme: patchContentTheme !== undefined ? patchContentTheme : existing.contentTheme,
         targetAudience:
-          patch.targetAudience !== undefined
-            ? patch.targetAudience.trim()
-            : existing.targetAudience,
+          patchTargetAudience !== undefined ? patchTargetAudience : existing.targetAudience,
         contentObjective:
-          patch.contentObjective !== undefined
-            ? patch.contentObjective.trim()
-            : existing.contentObjective,
-        toneOfVoice:
-          patch.toneOfVoice !== undefined ? patch.toneOfVoice.trim() : existing.toneOfVoice,
+          patchContentObjective !== undefined ? patchContentObjective : existing.contentObjective,
+        toneOfVoice: patchToneOfVoice !== undefined ? patchToneOfVoice : existing.toneOfVoice,
         contentLength: patch.contentLength ?? existing.contentLength,
         scheduledDate:
           patch.scheduledDate !== undefined
@@ -1999,11 +2088,11 @@ export class LocalJsonStorageRepository implements StorageRepository {
             : existing.publishedAt,
         body: nextBody,
         generationOptions: patch.generationOptions ?? existing.generationOptions,
-        promptId: patch.promptId !== undefined ? patch.promptId : existing.promptId,
+        promptId: patchPromptId !== undefined ? patchPromptId : existing.promptId,
         promptVersion:
-          patch.promptVersion !== undefined ? patch.promptVersion : existing.promptVersion,
-        model: patch.model !== undefined ? patch.model : existing.model,
-        generatedAt: patch.generatedAt !== undefined ? patch.generatedAt : existing.generatedAt,
+          patchPromptVersion !== undefined ? patchPromptVersion : existing.promptVersion,
+        model: patchModel !== undefined ? patchModel : existing.model,
+        generatedAt: patchGeneratedAt !== undefined ? patchGeneratedAt : existing.generatedAt,
         updatedAt: now,
       };
 
@@ -2042,6 +2131,19 @@ export class LocalJsonStorageRepository implements StorageRepository {
       throw new ContentAssetValidationError(`Invalid workflowStatus: ${input.workflowStatus}`);
     }
     const body = sanitizeAssetBody(input.body);
+    const inputTitle = parseOptionalAssetString(input.title, 'title', { treatNullAsOmitted: true });
+    const inputChangeSummary = parseOptionalAssetString(input.changeSummary, 'changeSummary', {
+      treatNullAsOmitted: true,
+    });
+    const inputActionType = parseOptionalAssetString(input.actionType, 'actionType', {
+      treatNullAsOmitted: true,
+    });
+    const inputPromptId = parseOptionalAssetString(input.promptId, 'promptId', { allowNull: true });
+    const inputPromptVersion = parseOptionalAssetString(input.promptVersion, 'promptVersion', {
+      allowNull: true,
+    });
+    const inputModel = parseOptionalAssetString(input.model, 'model', { allowNull: true });
+    const inputGeneratedAt = parseOptionalAssetTimestamp(input.generatedAt, 'generatedAt');
 
     return this.runSerialized(async () => {
       const db = await this.readDb();
@@ -2058,7 +2160,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
       const maxVer = existingVersions.reduce((acc, v) => Math.max(acc, v.versionNumber), 0);
       const nextVersionNumber = Math.max(existing.currentVersionNumber, maxVer) + 1;
       const now = new Date().toISOString();
-      const nextTitle = input.title?.trim() || existing.title;
+      const nextTitle = inputTitle || existing.title;
       const nextSource: ContentAssetSource = input.source ?? 'edited_ai';
       const isProtectedStatus =
         existing.workflowStatus === 'approved' || existing.workflowStatus === 'published';
@@ -2073,13 +2175,13 @@ export class LocalJsonStorageRepository implements StorageRepository {
         versionNumber: nextVersionNumber,
         title: nextTitle,
         body,
-        changeSummary: String(input.changeSummary ?? `Version ${nextVersionNumber} saved`).trim(),
-        actionType: String(input.actionType ?? 'refinement').trim(),
+        changeSummary: inputChangeSummary || `Version ${nextVersionNumber} saved`,
+        actionType: inputActionType || 'refinement',
         source: nextSource,
-        promptId: input.promptId !== undefined ? input.promptId : existing.promptId,
+        promptId: inputPromptId !== undefined ? inputPromptId : existing.promptId,
         promptVersion:
-          input.promptVersion !== undefined ? input.promptVersion : existing.promptVersion,
-        model: input.model !== undefined ? input.model : existing.model,
+          inputPromptVersion !== undefined ? inputPromptVersion : existing.promptVersion,
+        model: inputModel !== undefined ? inputModel : existing.model,
         createdAt: now,
       };
 
@@ -2093,7 +2195,7 @@ export class LocalJsonStorageRepository implements StorageRepository {
         promptId: version.promptId,
         promptVersion: version.promptVersion,
         model: version.model,
-        generatedAt: input.generatedAt !== undefined ? input.generatedAt : existing.generatedAt,
+        generatedAt: inputGeneratedAt !== undefined ? inputGeneratedAt : existing.generatedAt,
         updatedAt: now,
       };
 
@@ -3317,19 +3419,53 @@ export class SupabaseStorageRepository implements StorageRepository {
       throw new ContentAssetValidationError('scheduledDate must be a valid YYYY-MM-DD date.');
     }
     const sanitizedBody = patch.body !== undefined ? sanitizeAssetBody(patch.body) : undefined;
+    const patchTitle = parseOptionalAssetString(patch.title, 'title', { treatNullAsOmitted: true });
+    const patchPlatform = parseOptionalAssetString(patch.platform, 'platform', {
+      treatNullAsOmitted: true,
+    });
+    const patchFormatLabel = parseOptionalAssetString(patch.formatLabel, 'formatLabel', {
+      treatNullAsOmitted: true,
+    });
+    const patchContentPillar = parseOptionalAssetString(patch.contentPillar, 'contentPillar', {
+      treatNullAsOmitted: true,
+    });
+    const patchContentTheme = parseOptionalAssetString(patch.contentTheme, 'contentTheme', {
+      treatNullAsOmitted: true,
+    });
+    const patchTargetAudience = parseOptionalAssetString(patch.targetAudience, 'targetAudience', {
+      treatNullAsOmitted: true,
+    });
+    const patchContentObjective = parseOptionalAssetString(
+      patch.contentObjective,
+      'contentObjective',
+      { treatNullAsOmitted: true },
+    );
+    const patchToneOfVoice = parseOptionalAssetString(patch.toneOfVoice, 'toneOfVoice', {
+      treatNullAsOmitted: true,
+    });
+    const patchChangeSummary = parseOptionalAssetString(patch.changeSummary, 'changeSummary', {
+      treatNullAsOmitted: true,
+    });
+    const patchActionType = parseOptionalAssetString(patch.actionType, 'actionType', {
+      treatNullAsOmitted: true,
+    });
+    const patchPromptId = parseOptionalAssetString(patch.promptId, 'promptId', { allowNull: true });
+    const patchPromptVersion = parseOptionalAssetString(patch.promptVersion, 'promptVersion', {
+      allowNull: true,
+    });
+    const patchModel = parseOptionalAssetString(patch.model, 'model', { allowNull: true });
+    const patchGeneratedAt = parseOptionalAssetTimestamp(patch.generatedAt, 'generatedAt');
 
     const rpcPatch: Record<string, unknown> = {};
-    if (patch.title !== undefined) rpcPatch.title = patch.title.trim();
-    if (patch.platform !== undefined) rpcPatch.platform = patch.platform.trim();
+    if (patchTitle !== undefined) rpcPatch.title = patchTitle;
+    if (patchPlatform !== undefined) rpcPatch.platform = patchPlatform;
     if (patch.formatCategory !== undefined) rpcPatch.format_category = patch.formatCategory;
-    if (patch.formatLabel !== undefined) rpcPatch.format_label = patch.formatLabel.trim();
-    if (patch.contentPillar !== undefined) rpcPatch.content_pillar = patch.contentPillar.trim();
-    if (patch.contentTheme !== undefined) rpcPatch.content_theme = patch.contentTheme.trim();
-    if (patch.targetAudience !== undefined) rpcPatch.target_audience = patch.targetAudience.trim();
-    if (patch.contentObjective !== undefined) {
-      rpcPatch.content_objective = patch.contentObjective.trim();
-    }
-    if (patch.toneOfVoice !== undefined) rpcPatch.tone_of_voice = patch.toneOfVoice.trim();
+    if (patchFormatLabel !== undefined) rpcPatch.format_label = patchFormatLabel;
+    if (patchContentPillar !== undefined) rpcPatch.content_pillar = patchContentPillar;
+    if (patchContentTheme !== undefined) rpcPatch.content_theme = patchContentTheme;
+    if (patchTargetAudience !== undefined) rpcPatch.target_audience = patchTargetAudience;
+    if (patchContentObjective !== undefined) rpcPatch.content_objective = patchContentObjective;
+    if (patchToneOfVoice !== undefined) rpcPatch.tone_of_voice = patchToneOfVoice;
     if (patch.contentLength !== undefined) rpcPatch.content_length = patch.contentLength;
     if (patch.scheduledDate !== undefined) {
       rpcPatch.scheduled_date =
@@ -3341,13 +3477,13 @@ export class SupabaseStorageRepository implements StorageRepository {
     if (patch.generationOptions !== undefined) {
       rpcPatch.generation_options = patch.generationOptions;
     }
-    if (patch.promptId !== undefined) rpcPatch.prompt_id = patch.promptId;
-    if (patch.promptVersion !== undefined) rpcPatch.prompt_version = patch.promptVersion;
-    if (patch.model !== undefined) rpcPatch.model = patch.model;
-    if (patch.generatedAt !== undefined) rpcPatch.generated_at = patch.generatedAt;
+    if (patchPromptId !== undefined) rpcPatch.prompt_id = patchPromptId;
+    if (patchPromptVersion !== undefined) rpcPatch.prompt_version = patchPromptVersion;
+    if (patchModel !== undefined) rpcPatch.model = patchModel;
+    if (patchGeneratedAt !== undefined) rpcPatch.generated_at = patchGeneratedAt;
     if (patch.createVersion !== undefined) rpcPatch.create_version = patch.createVersion === true;
-    if (patch.changeSummary !== undefined) rpcPatch.change_summary = patch.changeSummary.trim();
-    if (patch.actionType !== undefined) rpcPatch.action_type = patch.actionType.trim();
+    if (patchChangeSummary !== undefined) rpcPatch.change_summary = patchChangeSummary;
+    if (patchActionType !== undefined) rpcPatch.action_type = patchActionType;
 
     try {
       const rpcRes = await this.request<{
@@ -3379,19 +3515,32 @@ export class SupabaseStorageRepository implements StorageRepository {
       throw new ContentAssetValidationError(`Invalid workflowStatus: ${input.workflowStatus}`);
     }
     const body = sanitizeAssetBody(input.body);
+    const title = parseOptionalAssetString(input.title, 'title', { treatNullAsOmitted: true });
+    const changeSummary = parseOptionalAssetString(input.changeSummary, 'changeSummary', {
+      treatNullAsOmitted: true,
+    });
+    const actionType = parseOptionalAssetString(input.actionType, 'actionType', {
+      treatNullAsOmitted: true,
+    });
+    const promptId = parseOptionalAssetString(input.promptId, 'promptId', { allowNull: true });
+    const promptVersion = parseOptionalAssetString(input.promptVersion, 'promptVersion', {
+      allowNull: true,
+    });
+    const model = parseOptionalAssetString(input.model, 'model', { allowNull: true });
+    const generatedAt = parseOptionalAssetTimestamp(input.generatedAt, 'generatedAt');
 
     const rpcInput: Record<string, unknown> = {
       body,
     };
-    if (input.title !== undefined) rpcInput.title = input.title.trim();
-    if (input.changeSummary !== undefined) rpcInput.change_summary = input.changeSummary.trim();
-    if (input.actionType !== undefined) rpcInput.action_type = input.actionType.trim();
+    if (title !== undefined) rpcInput.title = title;
+    if (changeSummary !== undefined) rpcInput.change_summary = changeSummary;
+    if (actionType !== undefined) rpcInput.action_type = actionType;
     if (input.source !== undefined) rpcInput.source = input.source;
     if (input.workflowStatus !== undefined) rpcInput.workflow_status = input.workflowStatus;
-    if (input.promptId !== undefined) rpcInput.prompt_id = input.promptId;
-    if (input.promptVersion !== undefined) rpcInput.prompt_version = input.promptVersion;
-    if (input.model !== undefined) rpcInput.model = input.model;
-    if (input.generatedAt !== undefined) rpcInput.generated_at = input.generatedAt;
+    if (promptId !== undefined) rpcInput.prompt_id = promptId;
+    if (promptVersion !== undefined) rpcInput.prompt_version = promptVersion;
+    if (model !== undefined) rpcInput.model = model;
+    if (generatedAt !== undefined) rpcInput.generated_at = generatedAt;
 
     try {
       const rpcRes = await this.request<{

@@ -98,6 +98,7 @@ export interface GeminiDiagnosticContext {
   brandId?: string;
   promptId?: string;
   stage?: string;
+  timeoutMs?: number;
 }
 
 export type GeminiGenerateFn = (
@@ -722,7 +723,12 @@ export async function generateGeminiContent(
 
   const nowFn = options?.now ?? Date.now;
   const startedAt = nowFn();
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
+  const requestedTimeoutMs =
+    options?.timeoutMs ?? options?.diagnostics?.timeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
+  const timeoutMs =
+    typeof requestedTimeoutMs === 'number' && Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
+      ? Math.min(DEFAULT_AI_TIMEOUT_MS, Math.max(1_000, requestedTimeoutMs))
+      : DEFAULT_AI_TIMEOUT_MS;
   const maxRetries = Math.max(0, options?.maxRetries ?? DEFAULT_AI_MAX_RETRIES);
   const retryBaseDelayMs = Math.max(
     0,

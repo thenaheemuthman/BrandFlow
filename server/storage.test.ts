@@ -8,6 +8,7 @@ import {
   CalendarValidationError,
   ContentAssetValidationError,
   LocalJsonStorageRepository,
+  SupabasePersistenceError,
   SupabaseStorageRepository,
   validateServerBrandInput,
 } from './storage.ts';
@@ -2377,6 +2378,206 @@ test('Phase 4B DEF-09 & DEF-07: partial calendar date-update validation and cale
     assert.equal(movedSupabase?.calendarId, cal2Id);
     assert.equal(movedSupabase?.scheduledDate, '2026-12-20');
     assert.equal(itemPatchCount, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('createContentAssetVersion validates RPC payload keys, tolerates nullable fields, and classifies DB/PostgREST errors safely', async () => {
+  const ownerId = '11111111-1111-4111-8111-111111111111';
+  const brandId = '22222222-2222-4222-8222-222222222222';
+  const assetId = '66666666-6666-4666-8666-666666666666';
+
+  const originalFetch = globalThis.fetch;
+  let lastRpcBody: Record<string, unknown> | undefined;
+  const readLastRpcBody = (): Record<string, unknown> => {
+    assert.ok(lastRpcBody, 'Expected RPC request body to be recorded');
+    return lastRpcBody;
+  };
+  let mockResponse: { status: number; body: unknown } = { status: 200, body: null };
+
+  const validBody = {
+    hook: 'Hook',
+    alternativeHooks: [],
+    mainCopy: 'Expanded article intro.',
+    cta: 'Read more',
+    hashtags: ['#B2B'],
+    visualDirection: '',
+    carouselSlides: [],
+    videoScript: null,
+    articleSections: [{ heading: 'Section 1', body: 'Deepened content.' }],
+    adaptationNotes: '',
+    suppliedFactsUsed: ['Brand fact'],
+    missingContextNotes: [],
+    researchCaveat: '',
+  };
+
+  globalThis.fetch = (async (_input, init) => {
+    lastRpcBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(JSON.stringify(mockResponse.body), { status: mockResponse.status });
+  }) as typeof fetch;
+
+  try {
+    const repo = new SupabaseStorageRepository(
+      'https://example.supabase.co',
+      'anon-key',
+      'owner-jwt',
+      ownerId,
+      'owner@example.com',
+    );
+
+    // 1. Successful RPC call verifies exact parameter names & response mapping
+    mockResponse = {
+      status: 200,
+      body: {
+        asset: {
+          id: assetId,
+          user_id: ownerId,
+          brand_id: brandId,
+          title: 'Expanded Guide',
+          platform: 'Blog / Website',
+          format_category: 'long_form_article',
+          format_label: 'Long-Form Article / Blog',
+          content_pillar: 'Authority',
+          content_theme: 'Clarity',
+          target_audience: 'Founders',
+          content_objective: 'Educate',
+          tone_of_voice: 'Direct',
+          content_length: 'long',
+          scheduled_date: null,
+          workflow_status: 'draft',
+          source: 'edited_ai',
+          current_version_number: 2,
+          approved_version_number: null,
+          approved_at: null,
+          published_at: null,
+          body: validBody,
+          generation_options: {},
+          handoff_snapshot: null,
+          prompt_id: 'content_studio_refine_asset',
+          prompt_version: 'v1',
+          model: 'gemini-4-hydrogen',
+          generated_at: '2026-12-01T01:00:00.000Z',
+          created_at: '2026-11-30T00:00:00.000Z',
+          updated_at: '2026-12-01T01:00:00.000Z',
+        },
+        versions: [
+          {
+            id: '77777777-7777-4777-8777-777777777702',
+            user_id: ownerId,
+            brand_id: brandId,
+            asset_id: assetId,
+            version_number: 2,
+            title: 'Expanded Guide',
+            body: validBody,
+            change_summary: 'Expanded draft with deeper detail',
+            action_type: 'ai_expand',
+            source: 'edited_ai',
+            prompt_id: 'content_studio_refine_asset',
+            prompt_version: 'v1',
+            model: 'gemini-4-hydrogen',
+            created_at: '2026-12-01T01:00:00.000Z',
+          },
+        ],
+      },
+    };
+
+    const created = await repo.createContentAssetVersion(brandId, assetId, {
+      title: 'Expanded Guide',
+      body: validBody,
+      changeSummary: 'Expanded draft with deeper detail',
+      actionType: 'ai_expand',
+      source: 'edited_ai',
+      promptId: 'content_studio_refine_asset',
+      promptVersion: 'v1',
+      model: 'gemini-4-hydrogen',
+      generatedAt: '2026-12-01T01:00:00.000Z',
+    });
+    assert.equal(created?.currentVersionNumber, 2);
+    assert.equal(created?.versions.length, 1);
+    assert.equal(created?.versions[0].actionType, 'ai_expand');
+    const firstRpcBody = readLastRpcBody();
+    assert.equal(firstRpcBody.p_brand_id, brandId);
+    assert.equal(firstRpcBody.p_asset_id, assetId);
+    const rpcInput = firstRpcBody.p_input as Record<string, unknown>;
+    assert.equal(rpcInput.title, 'Expanded Guide');
+    assert.equal(rpcInput.change_summary, 'Expanded draft with deeper detail');
+    assert.equal(rpcInput.action_type, 'ai_expand');
+    assert.equal(rpcInput.prompt_id, 'content_studio_refine_asset');
+    assert.equal(rpcInput.generated_at, '2026-12-01T01:00:00.000Z');
+
+    // 2. Null optional string fields do NOT throw TypeError on .trim()
+    await repo.createContentAssetVersion(brandId, assetId, {
+      title: null as unknown as string,
+      changeSummary: null as unknown as string,
+      actionType: null as unknown as string,
+      promptId: null,
+      generatedAt: null,
+      body: validBody,
+    });
+    const nullableInput = readLastRpcBody().p_input as Record<string, unknown>;
+    assert.equal('title' in nullableInput, false);
+    assert.equal('change_summary' in nullableInput, false);
+    assert.equal('action_type' in nullableInput, false);
+    assert.equal(nullableInput.prompt_id, null);
+    assert.equal(nullableInput.generated_at, null);
+
+    // 3. Invalid generatedAt rejected cleanly before RPC call
+    await assert.rejects(
+      () =>
+        repo.createContentAssetVersion(brandId, assetId, {
+          body: validBody,
+          generatedAt: 'not-a-timestamp',
+        }),
+      ContentAssetValidationError,
+    );
+
+    // 4. PGRST202 missing RPC/stale schema cache produces SupabasePersistenceError with pgCode & status
+    mockResponse = {
+      status: 404,
+      body: {
+        code: 'PGRST202',
+        message: 'Could not find the function public.create_content_asset_version_tx in the schema cache',
+      },
+    };
+    await assert.rejects(
+      () => repo.createContentAssetVersion(brandId, assetId, { body: validBody }),
+      (err: unknown) => {
+        assert.ok(err instanceof SupabasePersistenceError);
+        assert.equal(err.message, 'Failed to create content asset version.');
+        assert.equal(err.pgCode, 'PGRST202');
+        assert.equal(err.status, 404);
+        assert.doesNotMatch(err.message, /PGRST202|schema cache|function/i);
+        return true;
+      },
+    );
+
+    // 5. Postgres check constraint 23514 maps to ContentAssetValidationError with sanitized fallback
+    mockResponse = {
+      status: 400,
+      body: {
+        code: '23514',
+        message: 'new row for relation "content_asset_versions" violates check constraint "chk_action"',
+      },
+    };
+    await assert.rejects(
+      () => repo.createContentAssetVersion(brandId, assetId, { body: validBody }),
+      (err: unknown) => {
+        assert.ok(err instanceof ContentAssetValidationError);
+        assert.equal(err.message, 'Failed to create content asset version.');
+        return true;
+      },
+    );
+
+    // 6. Ownership / RLS error maps to BrandAccessError
+    mockResponse = {
+      status: 403,
+      body: { code: '42501', message: 'permission denied' },
+    };
+    await assert.rejects(
+      () => repo.createContentAssetVersion(brandId, assetId, { body: validBody }),
+      BrandAccessError,
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

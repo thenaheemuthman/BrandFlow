@@ -12,6 +12,7 @@ import {
   ContentAssetValidationError,
   LocalJsonStorageRepository,
   ModuleValidationError,
+  SupabasePersistenceError,
 } from './storage.ts';
 import {
   DEFAULT_GEMINI_MODEL,
@@ -3518,6 +3519,384 @@ test('Content Length Intelligence API: forwards per-length maxOutputTokens and e
         },
       },
     );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Long-form bounded expansion targets exact range with bounded timeoutMs, and insufficient remaining budget skips expansion cleanly', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brandflow-longform-expand-'));
+  const words = (n: number, prefix = 'w') =>
+    Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`).join(' ');
+
+  try {
+    const ownerRepo = new LocalJsonStorageRepository(OWNER_ID, 'owner@example.com', tempDir);
+    const brand = await ownerRepo.createBrand({
+      brandName: 'Vanguard Strategy Co',
+      businessDescription: 'B2B positioning and revenue architecture advisory.',
+      industry: 'B2B Consulting',
+      productsOrServices: 'Positioning Sprints, Editorial Systems',
+      targetMarket: 'B2B founders and CMOs',
+      primaryLocation: 'Austin, TX',
+    });
+
+    // Part 1: Short initial Long-Form Medium article triggers bounded expand with per-section guidance & bounded timeoutMs
+    let seenExpansionPrompt = '';
+    let seenExpansionTimeoutMs: number | undefined;
+    let callIdx = 0;
+
+    await withTestServer(
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/brands/${brand.id}/prompts/execute`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer owner-token',
+          },
+          body: JSON.stringify({
+            promptId: 'content_studio_generate_asset',
+            variables: {
+              studioGenerationOptions: {
+                platform: 'Blog / Website',
+                formatCategory: 'long_form_article',
+                contentLength: 'medium',
+              },
+              studioCalendarBrief: { mode: 'standalone', platform: 'Blog / Website' },
+            },
+          }),
+        });
+        assert.equal(res.status, 200);
+        const json = (await res.json()) as {
+          output: { asset: { hashtags: string[]; articleSections: Array<{ heading: string }> } };
+          lengthValidation?: {
+            status: string;
+            expansionAttempted?: boolean;
+            expansionApplied?: boolean;
+            wordCount: number;
+            sectionCount?: number;
+          };
+        };
+        assert.equal(callIdx, 2);
+        assert.ok(seenExpansionPrompt.includes('900–1,200'));
+        assert.ok(seenExpansionPrompt.includes('180–230 words per section'));
+        assert.ok(typeof seenExpansionTimeoutMs === 'number' && seenExpansionTimeoutMs > 0);
+        assert.ok(seenExpansionTimeoutMs! <= 50_000);
+        assert.equal(json.lengthValidation?.expansionAttempted, true);
+        assert.equal(json.lengthValidation?.expansionApplied, true);
+        assert.equal(json.lengthValidation?.status, 'within_target');
+        assert.ok((json.lengthValidation?.wordCount ?? 0) >= 900);
+        assert.equal(json.lengthValidation?.sectionCount, 5);
+        // Preserved hashtags omitted from expanded AI payload
+        assert.deepEqual(json.output.asset.hashtags, ['#B2BPositioning']);
+      },
+      {
+        storageFactory: (userId, _accessToken, userEmail) =>
+          new LocalJsonStorageRepository(userId, userEmail, tempDir),
+        generateAiContent: async (input, diagnostics) => {
+          callIdx += 1;
+          if (callIdx === 1) {
+            return {
+              text: JSON.stringify({
+                suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co'],
+                missingContextNotes: [],
+                researchCaveat: 'Human review required.',
+                aiSuggestions: {
+                  creativeRationale: 'Initial outline draft.',
+                  platformBestPracticesApplied: ['Scannable H2s'],
+                },
+                asset: {
+                  title: 'Why Positioning Matters',
+                  hook: 'Hook sentence.',
+                  alternativeHooks: ['Alt hook'],
+                  mainCopy: words(80, 'intro'),
+                  cta: 'Book a review.',
+                  hashtags: ['#B2BPositioning'],
+                  visualDirection: 'Clean editorial layout',
+                  articleSections: Array.from({ length: 3 }, (_, i) => ({
+                    heading: `Initial Section ${i + 1}`,
+                    body: words(110, `s${i}`),
+                  })),
+                },
+              }),
+              model: DEFAULT_GEMINI_MODEL,
+              generatedAt: '2026-12-01T00:00:00.000Z',
+            };
+          }
+
+          seenExpansionPrompt = input.prompt;
+          seenExpansionTimeoutMs = diagnostics?.timeoutMs;
+          // Expansion omits hashtags -> server merges & preserves initial hashtags cleanly
+          return {
+            text: JSON.stringify({
+              suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co', 'Austin, TX'],
+              missingContextNotes: [],
+              researchCaveat: 'Human review required.',
+              aiSuggestions: {
+                changeSummary: 'Expanded into 5 substantive sections.',
+                editorialNotes: ['Preserved thesis and added practical steps.'],
+              },
+              asset: {
+                title: 'Why Positioning Matters',
+                hook: 'Hook sentence.',
+                mainCopy: words(120, 'intro'),
+                cta: 'Book a review.',
+                articleSections: Array.from({ length: 5 }, (_, i) => ({
+                  heading: `Expanded Section ${i + 1}`,
+                  body: words(185, `exp${i}`),
+                })),
+              },
+            }),
+            model: DEFAULT_GEMINI_MODEL,
+            generatedAt: '2026-12-01T00:00:05.000Z',
+          };
+        },
+      },
+    );
+
+    // Part 2: Insufficient remaining timeout budget (< 18s) skips bounded expansion cleanly
+    let budgetCallCount = 0;
+    const realDateNow = Date.now;
+    let fakeClock = 10_000;
+    Date.now = () => fakeClock;
+    try {
+      await withTestServer(
+        async (baseUrl) => {
+          const res = await fetch(`${baseUrl}/api/brands/${brand.id}/prompts/execute`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer owner-token',
+            },
+            body: JSON.stringify({
+              promptId: 'content_studio_generate_asset',
+              variables: {
+                studioGenerationOptions: {
+                  platform: 'Blog / Website',
+                  formatCategory: 'long_form_article',
+                  contentLength: 'long',
+                },
+                studioCalendarBrief: { mode: 'standalone', platform: 'Blog / Website' },
+              },
+            }),
+          });
+          assert.equal(res.status, 200);
+          const json = (await res.json()) as {
+            output: { asset: { title: string } };
+            lengthValidation?: {
+              status: string;
+              expansionAttempted?: boolean;
+              expansionApplied?: boolean;
+              notice?: string;
+            };
+          };
+          assert.equal(budgetCallCount, 1);
+          assert.equal(json.output.asset.title, 'Budget Limited Draft');
+          assert.equal(json.lengthValidation?.status, 'substantially_short');
+          assert.equal(json.lengthValidation?.expansionAttempted, false);
+          assert.equal(json.lengthValidation?.expansionApplied, false);
+          assert.ok(json.lengthValidation?.notice);
+        },
+        {
+          storageFactory: (userId, _accessToken, userEmail) =>
+            new LocalJsonStorageRepository(userId, userEmail, tempDir),
+          generateAiContent: async () => {
+            budgetCallCount += 1;
+            // Simulate 34 seconds consumed by initial generation -> remainingBudgetMs = 16,000 (< 18,000)
+            fakeClock += 34_000;
+            return {
+              text: JSON.stringify({
+                suppliedFactsUsed: ['Brand Name: Vanguard Strategy Co'],
+                missingContextNotes: [],
+                researchCaveat: 'Pending review.',
+                aiSuggestions: { creativeRationale: 'Short.', platformBestPracticesApplied: ['H2s'] },
+                asset: {
+                  title: 'Budget Limited Draft',
+                  hook: 'Hook.',
+                  alternativeHooks: ['Alt'],
+                  mainCopy: words(90, 'intro'),
+                  cta: 'CTA.',
+                  hashtags: ['#B2B'],
+                  visualDirection: 'Clean',
+                  articleSections: [{ heading: 'Only Section', body: words(150, 'sec') }],
+                },
+              }),
+              model: DEFAULT_GEMINI_MODEL,
+              generatedAt: '2026-12-01T00:01:00.000Z',
+            };
+          },
+        },
+      );
+    } finally {
+      Date.now = realDateNow;
+    }
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /versions succeeds with full version history, preserves original asset on failure, and logs sanitized pgCode diagnostics', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'brandflow-versions-http-'));
+  try {
+    const ownerRepo = new LocalJsonStorageRepository(OWNER_ID, 'owner@example.com', tempDir);
+    const brand = await ownerRepo.createBrand({
+      brandName: 'Solstice Health',
+      businessDescription: 'Preventive diagnostics and personalized wellness membership.',
+      industry: 'Health & Wellness',
+      productsOrServices: 'Annual biomarker panels and clinician care plans',
+      targetMarket: 'Health-conscious professionals',
+      primaryLocation: 'Austin, TX',
+    });
+
+    const initialAsset = await ownerRepo.createContentAsset(brand.id, {
+      title: 'Original Short Article',
+      platform: 'Blog / Website',
+      formatCategory: 'long_form_article',
+      contentLength: 'medium',
+      body: {
+        hook: 'Original hook',
+        alternativeHooks: [],
+        mainCopy: 'Original intro paragraph.',
+        cta: 'Original CTA',
+        hashtags: ['#Wellness'],
+        visualDirection: '',
+        carouselSlides: [],
+        videoScript: null,
+        articleSections: [{ heading: 'Part 1', body: 'Original concise section.' }],
+        adaptationNotes: '',
+        suppliedFactsUsed: ['Solstice Health'],
+        missingContextNotes: [],
+        researchCaveat: 'Human review required.',
+      },
+    });
+
+    // 1. Validation failure (400) and persistence failure (500) leave original asset v1 completely intact
+    const loggedMessages: string[] = [];
+    const originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      loggedMessages.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      await withTestServer(
+        async (baseUrl) => {
+          const headers = {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer owner-token',
+          };
+          const badRes = await fetch(
+            `${baseUrl}/api/brands/${brand.id}/content-assets/${initialAsset.id}/versions`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                title: 'Should Not Overwrite',
+                body: { ...initialAsset.body, mainCopy: 'Attempted overwrite' },
+                generatedAt: 'invalid-timestamp',
+              }),
+            },
+          );
+          assert.equal(badRes.status, 400);
+
+          // Verify original asset remains untouched at v1
+          const unchanged = await ownerRepo.getContentAsset(brand.id, initialAsset.id);
+          assert.equal(unchanged?.currentVersionNumber, 1);
+          assert.equal(unchanged?.versions.length, 1);
+          assert.equal(unchanged?.title, 'Original Short Article');
+          assert.equal(unchanged?.body.mainCopy, 'Original intro paragraph.');
+
+          // 2. Valid POST .../versions creates v2 with expanded body
+          const okRes = await fetch(
+            `${baseUrl}/api/brands/${brand.id}/content-assets/${initialAsset.id}/versions`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                title: 'Expanded Deep-Dive Article',
+                body: {
+                  ...initialAsset.body,
+                  mainCopy: 'Expanded framing introduction with clear thesis.',
+                  articleSections: [
+                    { heading: 'Part 1', body: 'Substantive expanded section one.' },
+                    { heading: 'Part 2', body: 'New supporting section two.' },
+                  ],
+                },
+                changeSummary: 'Expanded draft with deeper detail',
+                actionType: 'ai_expand',
+                source: 'edited_ai',
+                promptId: 'content_studio_refine_asset',
+                promptVersion: 'v1',
+                model: DEFAULT_GEMINI_MODEL,
+                generatedAt: '2026-12-01T01:05:00.000Z',
+              }),
+            },
+          );
+          assert.equal(okRes.status, 201);
+          const createdJson = (await okRes.json()) as {
+            asset: {
+              currentVersionNumber: number;
+              title: string;
+              body: { articleSections: Array<{ heading: string }> };
+              versions: Array<{ versionNumber: number; actionType: string }>;
+            };
+          };
+          assert.equal(createdJson.asset.currentVersionNumber, 2);
+          assert.equal(createdJson.asset.title, 'Expanded Deep-Dive Article');
+          assert.equal(createdJson.asset.body.articleSections.length, 2);
+          assert.equal(createdJson.asset.versions.length, 2);
+          assert.equal(createdJson.asset.versions[0].versionNumber, 2);
+          assert.equal(createdJson.asset.versions[0].actionType, 'ai_expand');
+        },
+        {
+          storageFactory: (userId, _accessToken, userEmail) =>
+            new LocalJsonStorageRepository(userId, userEmail, tempDir),
+        },
+      );
+
+      // 3. Simulated SupabasePersistenceError logs pgCode + upstreamStatus + routeLabel without leaking SQL in JSON
+      await withTestServer(
+        async (baseUrl) => {
+          const errRes = await fetch(
+            `${baseUrl}/api/brands/${brand.id}/content-assets/${initialAsset.id}/versions`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: 'Bearer owner-token',
+              },
+              body: JSON.stringify({ body: initialAsset.body }),
+            },
+          );
+          assert.equal(errRes.status, 500);
+          const errJson = (await errRes.json()) as { error: string };
+          assert.equal(errJson.error, 'Failed to create content asset version.');
+          assert.doesNotMatch(errJson.error, /PGRST202|relation|schema/i);
+        },
+        {
+          storageFactory: () =>
+            ({
+              createContentAssetVersion: async () => {
+                throw new SupabasePersistenceError('Failed to create content asset version.', {
+                  status: 404,
+                  pgCode: 'PGRST202',
+                });
+              },
+            }) as unknown as ReturnType<NonNullable<CreateApiAppOptions['storageFactory']>>,
+        },
+      );
+
+      assert.ok(
+        loggedMessages.some(
+          (line) =>
+            line.includes('route=POST /api/brands/:id/content-assets/:assetId/versions') &&
+            line.includes('errorName=SupabasePersistenceError') &&
+            line.includes('pgCode=PGRST202') &&
+            line.includes('upstreamStatus=404'),
+        ),
+        `Expected sanitized server log with route, pgCode, and upstreamStatus. Got: ${loggedMessages.join(' | ')}`,
+      );
+    } finally {
+      console.error = originalConsoleError;
+    }
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }

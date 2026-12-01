@@ -15,6 +15,7 @@ import {
   buildDuplicateAssetInput,
   buildStudioGenerateVariables,
   buildStudioRefineVariables,
+  canStartStudioAssetOperation,
   computeStudioAdaptationTargetPlatform,
   computeStudioStats,
   countWords,
@@ -25,22 +26,30 @@ import {
   filterContentAssets,
   formatAssetAsPlainText,
   formatLengthOptionLabel,
+  formatPreservedRefinementSaveError,
   getPlatformCreativeGuidance,
   getStudioHandoffIdentityKey,
   inferFormatCategoryFromLabel,
   isAssetNotFoundError,
   measureContentAssetLength,
+  mergeExpandedStudioAsset,
   reconcileAssetsAfterUpsert,
   reconcileStateAfterAssetMissingOrDeleted,
   requiresVersionSnapshotOnBodyEdit,
   resetStudioEditorRefinementState,
   resolveContentLengthTarget,
+  resolvePostRefinementLengthValidation,
   resolveStudioMaxOutputTokens,
   shouldProcessStudioHandoff,
   shouldReloadStudioWorkspace,
   validateContentStudioHandoffPayload,
   type StudioWorkspaceFetcher,
 } from './contentStudioLogic.ts';
+import {
+  buildContentStudioCopySnapshot,
+  createBaselineSnapshot,
+  reconcileAsyncSaveResult,
+} from './unsavedChanges.ts';
 
 function makeBrand(overrides: Partial<Brand> = {}): Brand {
   return {
@@ -967,6 +976,207 @@ test('measureContentAssetLength excludes non-copy metadata and evaluateContentLe
   );
   const parsedOpts = refineVars.studioGenerationOptions as { contentLength: string };
   assert.equal(parsedOpts.contentLength, 'long');
+});
+
+test('mergeExpandedStudioAsset preserves existing structured fields and prevents collapsing long-form sections', () => {
+  const initialRaw = {
+    title: 'Original Strategic Guide',
+    hook: 'Why B2B positioning breaks at scale.',
+    alternativeHooks: ['Alt Hook 1', 'Alt Hook 2'],
+    mainCopy: 'Original framing intro.',
+    cta: 'Book a diagnostic call.',
+    hashtags: ['#B2B', '#Positioning'],
+    visualDirection: 'Clean editorial diagram',
+    adaptationNotes: 'Publish as canonical blog post.',
+    articleSections: [
+      { heading: 'Section 1', body: 'Initial concise copy.' },
+      { heading: 'Section 2', body: 'Initial second section.' },
+    ],
+  };
+
+  // Case 1: expansion omits hashtags, cta, visualDirection, adaptationNotes -> preserved cleanly
+  const expandedPartial = {
+    title: 'Expanded Strategic Guide',
+    mainCopy: 'Richer framing introduction explaining category framing.',
+    articleSections: [
+      { heading: 'Section 1', body: 'Deeply developed section one with concrete steps.' },
+      { heading: 'Section 2', body: 'Deeply developed section two with examples.' },
+      { heading: 'Section 3', body: 'Newly added third section covering trade-offs.' },
+    ],
+  };
+  const merged = mergeExpandedStudioAsset(initialRaw, expandedPartial, 'long_form_article');
+  assert.equal(merged.title, 'Expanded Strategic Guide');
+  assert.equal(merged.hook, 'Why B2B positioning breaks at scale.');
+  assert.deepEqual(merged.alternativeHooks, ['Alt Hook 1', 'Alt Hook 2']);
+  assert.equal(merged.cta, 'Book a diagnostic call.');
+  assert.deepEqual(merged.hashtags, ['#B2B', '#Positioning']);
+  assert.equal(merged.visualDirection, 'Clean editorial diagram');
+  assert.equal(merged.adaptationNotes, 'Publish as canonical blog post.');
+  assert.equal((merged.articleSections as Array<unknown>).length, 3);
+
+  // Case 2: expansion returns empty articleSections for long_form_article -> original sections preserved
+  const flattenedAttempt = {
+    mainCopy: 'Tried to flatten everything.',
+    articleSections: [],
+  };
+  const preservedSections = mergeExpandedStudioAsset(
+    initialRaw,
+    flattenedAttempt,
+    'long_form_article',
+  );
+  assert.equal((preservedSections.articleSections as Array<unknown>).length, 2);
+});
+
+test('duplicate expansion prevention, failure-safe error formatting, and post-expansion editor & version refresh', () => {
+  // Duplicate / concurrent mutation lock
+  assert.equal(
+    canStartStudioAssetOperation({ hasAsset: false, inFlight: false, saving: false, refining: false }),
+    false,
+  );
+  assert.equal(
+    canStartStudioAssetOperation({ hasAsset: true, inFlight: true, saving: false, refining: false }),
+    false,
+  );
+  assert.equal(
+    canStartStudioAssetOperation({ hasAsset: true, inFlight: false, saving: true, refining: false }),
+    false,
+  );
+  assert.equal(
+    canStartStudioAssetOperation({ hasAsset: true, inFlight: false, saving: false, refining: true }),
+    false,
+  );
+  assert.equal(
+    canStartStudioAssetOperation({
+      hasAsset: true,
+      inFlight: false,
+      saving: false,
+      refining: false,
+      deleting: true,
+    }),
+    false,
+  );
+  assert.equal(
+    canStartStudioAssetOperation({ hasAsset: true, inFlight: false, saving: false, refining: false }),
+    true,
+  );
+
+  // Failure-safe save error formatting confirms original draft remains preserved
+  assert.equal(
+    formatPreservedRefinementSaveError(new Error('Failed to create content asset version.')),
+    'Failed to create content asset version. Your original draft remains preserved.',
+  );
+  assert.equal(
+    formatPreservedRefinementSaveError('unexpected non-error'),
+    'Failed to create content asset version. Your original draft remains preserved.',
+  );
+
+  // Editor copy reconciliation & length validation refresh after successful Expand Draft
+  const words = (n: number, prefix = 'w') =>
+    Array.from({ length: n }, (_, i) => `${prefix}${i + 1}`).join(' ');
+  const brand = makeBrand();
+  const baseOpts = buildDefaultGenerationOptions(extractStudioApprovedContext(brand, []), null);
+  const initialBody = {
+    ...createEmptyAssetBody(),
+    mainCopy: words(90, 'intro'),
+    articleSections: [
+      { heading: 'Sec 1', body: words(100, 'a') },
+      { heading: 'Sec 2', body: words(100, 'b') },
+    ],
+  };
+  const expandedCompliantBody = {
+    ...createEmptyAssetBody(),
+    mainCopy: words(130, 'intro'),
+    articleSections: Array.from({ length: 5 }, (_, i) => ({
+      heading: `Expanded Section ${i + 1}`,
+      body: words(190, `exp${i}`),
+    })),
+  };
+
+  const expandedAsset: ContentAsset = {
+    id: 'asset-expand-refresh',
+    userId: brand.userId,
+    brandId: brand.id,
+    calendarId: null,
+    calendarItemId: null,
+    title: 'Expanded Medium Article',
+    platform: 'Blog / Website',
+    formatCategory: 'long_form_article',
+    formatLabel: 'Long-Form Article / Blog',
+    contentPillar: 'Positioning',
+    contentTheme: 'Clarity',
+    targetAudience: 'Founders',
+    contentObjective: 'Educate',
+    toneOfVoice: 'Direct',
+    contentLength: 'medium',
+    scheduledDate: null,
+    workflowStatus: 'draft',
+    source: 'edited_ai',
+    currentVersionNumber: 2,
+    approvedVersionNumber: null,
+    approvedAt: null,
+    publishedAt: null,
+    body: expandedCompliantBody,
+    generationOptions: { ...baseOpts, formatCategory: 'long_form_article', contentLength: 'medium' },
+    handoffSnapshot: null,
+    promptId: 'content_studio_refine_asset',
+    promptVersion: 'v1',
+    model: 'gemini-4-hydrogen',
+    generatedAt: '2026-12-01T00:00:00.000Z',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  // Compliant expansion clears short-length warning
+  assert.equal(resolvePostRefinementLengthValidation(expandedAsset, 'expand'), undefined);
+
+  // Under-target expansion returns updated evaluation reflecting higher word count
+  const stillShortAsset: ContentAsset = {
+    ...expandedAsset,
+    body: {
+      ...createEmptyAssetBody(),
+      mainCopy: words(100, 'intro'),
+      articleSections: Array.from({ length: 3 }, (_, i) => ({
+        heading: `Sec ${i + 1}`,
+        body: words(150, `mid${i}`),
+      })),
+    },
+  };
+  const updatedEval = resolvePostRefinementLengthValidation(stillShortAsset, 'expand');
+  assert.equal(updatedEval?.status, 'substantially_short');
+  assert.equal(updatedEval?.expansionAttempted, true);
+  assert.equal(updatedEval?.expansionApplied, true);
+  assert.ok((updatedEval?.wordCount ?? 0) > 500);
+
+  // Editor state & asset list reconcile cleanly to expanded v2 content
+  const reconciledList = reconcileAssetsAfterUpsert(
+    [{ ...expandedAsset, currentVersionNumber: 1, body: initialBody }],
+    expandedAsset,
+  );
+  assert.equal(reconciledList.length, 1);
+  assert.equal(reconciledList[0].currentVersionNumber, 2);
+
+  const editorReconcile = reconcileAsyncSaveResult({
+    currentRevision: 1,
+    saveStartRevision: 1,
+    currentBrandId: brand.id,
+    requestBrandId: brand.id,
+    currentState: { title: 'Initial Title', body: initialBody, hashtagsText: '' },
+    savedState: { title: expandedAsset.title, body: expandedAsset.body, hashtagsText: '' },
+    buildSnapshotValue: buildContentStudioCopySnapshot,
+  });
+  assert.equal(editorReconcile.status, 'clean');
+  assert.equal(editorReconcile.nextState.title, 'Expanded Medium Article');
+  assert.equal(editorReconcile.nextState.body.articleSections.length, 5);
+  assert.equal(
+    editorReconcile.nextSnapshot,
+    createBaselineSnapshot(
+      buildContentStudioCopySnapshot({
+        title: expandedAsset.title,
+        body: expandedAsset.body,
+        hashtagsText: '',
+      }),
+    ),
+  );
 });
 
 

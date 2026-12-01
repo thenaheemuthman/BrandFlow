@@ -42,16 +42,19 @@ import {
   buildDuplicateAssetInput,
   buildStudioGenerateVariables,
   buildStudioRefineVariables,
+  canStartStudioAssetOperation,
   computeStudioStats,
   createEmptyAssetBody,
   extractStudioApprovedContext,
   fetchStudioWorkspaceSnapshot,
   formatLengthOptionLabel,
+  formatPreservedRefinementSaveError,
   getFormatCategoryLabel,
   isAssetNotFoundError,
   reconcileAssetsAfterUpsert,
   reconcileStateAfterAssetMissingOrDeleted,
   resolveContentLengthTarget,
+  resolvePostRefinementLengthValidation,
   shouldProcessStudioHandoff,
   validateContentStudioHandoffPayload,
   type ContentLengthEvaluation,
@@ -691,7 +694,18 @@ export function ContentStudioView({
     nextBody: ContentAssetBody,
     saveOptions?: { createVersion?: boolean; changeSummary?: string },
   ): Promise<boolean> => {
-    if (!activeAsset || saving) return false;
+    if (
+      !canStartStudioAssetOperation({
+        hasAsset: Boolean(activeAsset),
+        inFlight: inFlightRef.current,
+        saving,
+        refining,
+        deleting,
+      }) ||
+      !activeAsset
+    ) {
+      return false;
+    }
     const requestBrandId = brandId;
     const targetAssetId = activeAsset.id;
     setSaving(true);
@@ -734,7 +748,18 @@ export function ContentStudioView({
   };
 
   const handleChangeStatus = async (nextStatus: ContentAssetStatus) => {
-    if (!activeAsset || saving) return;
+    if (
+      !canStartStudioAssetOperation({
+        hasAsset: Boolean(activeAsset),
+        inFlight: inFlightRef.current,
+        saving,
+        refining,
+        deleting,
+      }) ||
+      !activeAsset
+    ) {
+      return;
+    }
     const requestBrandId = brandId;
     const targetAssetId = activeAsset.id;
     setSaving(true);
@@ -774,7 +799,18 @@ export function ContentStudioView({
       selectedSectionText?: string;
     },
   ): Promise<boolean> => {
-    if (!activeAsset || inFlightRef.current) return false;
+    if (
+      !canStartStudioAssetOperation({
+        hasAsset: Boolean(activeAsset),
+        inFlight: inFlightRef.current,
+        saving,
+        refining,
+        deleting,
+      }) ||
+      !activeAsset
+    ) {
+      return false;
+    }
     const requestBrandId = brand.id;
     const targetAsset = activeAsset;
     inFlightRef.current = true;
@@ -784,6 +820,7 @@ export function ContentStudioView({
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    let saveStage = false;
 
     try {
       const variables = buildStudioRefineVariables(
@@ -822,6 +859,7 @@ export function ContentStudioView({
         action,
       );
 
+      saveStage = true;
       const { asset } = await api.createContentAssetVersion(requestBrandId, targetAsset.id, {
         title: refined.title,
         body: refined.body,
@@ -838,7 +876,10 @@ export function ContentStudioView({
 
       setActiveAsset(asset);
       setAssets((prev) => reconcileAssetsAfterUpsert(prev, asset));
-      setLengthValidationByAssetId((prev) => ({ ...prev, [targetAsset.id]: undefined }));
+      setLengthValidationByAssetId((prev) => ({
+        ...prev,
+        [targetAsset.id]: resolvePostRefinementLengthValidation(asset, action),
+      }));
       await onStudioChangedRef.current();
       onToastRef.current(
         'success',
@@ -852,6 +893,10 @@ export function ContentStudioView({
           targetAsset.id,
           'This content asset no longer exists and has been cleared.',
         );
+      } else if (saveStage) {
+        const preservedMsg = formatPreservedRefinementSaveError(err);
+        setRefineError(preservedMsg);
+        onToastRef.current('error', preservedMsg);
       } else {
         const classified = classifyStudioAiError(err);
         setRefineError(classified.message);
@@ -868,7 +913,18 @@ export function ContentStudioView({
   };
 
   const handleRestoreVersion = async (version: ContentAssetVersion) => {
-    if (!activeAsset || saving) return;
+    if (
+      !canStartStudioAssetOperation({
+        hasAsset: Boolean(activeAsset),
+        inFlight: inFlightRef.current,
+        saving,
+        refining,
+        deleting,
+      }) ||
+      !activeAsset
+    ) {
+      return;
+    }
     const requestBrandId = brandId;
     const targetAssetId = activeAsset.id;
     setSaving(true);
